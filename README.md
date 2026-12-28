@@ -1,16 +1,17 @@
 # agentleisure-guard
 
-Hard limits for AI agent tools, enforced in code instead of the prompt. Node 18+.
+Hard limits for AI agent tools, enforced in code instead of the prompt. Node 20+.
 
 **0 dependencies · 0 install scripts.** Installs cleanly under npm v12 defaults, with nothing to approve in `allowScripts`.
 
-- **Human approval** for destructive actions: `DROP`/`TRUNCATE`, `UPDATE`/`DELETE` without `WHERE`, `rm -rf` and PowerShell `Remove-Item -Recurse`, force push and remote branch deletion, `curl | sh`, database resets (`prisma migrate reset`), Terraform/Kubernetes/cloud deletions, `gh repo delete`, `npm unpublish`.
-- **Secret blocking**: API keys, private keys and `.env` contents never go out through a network tool.
+- **Human approval** for destructive actions: `DROP`/`TRUNCATE`, `UPDATE`/`DELETE` without a `WHERE` that narrows it (also in MCP query fields and in `psql`, `mysql`, `sqlite3` or `mongosh` commands), `rm -rf` and PowerShell `Remove-Item -Recurse`, force push and remote branch deletion, `curl | sh`, database resets (`prisma migrate reset`), Terraform/Kubernetes/cloud deletions, `gh repo delete`, `npm unpublish`.
+- **Secret blocking**: known API key shapes, private keys and credential files such as `.env` are refused in network and git commands and in the arguments of MCP tools that send things.
 - **Loop breaker**: stops retrying the same failing call.
 - **Budget cap**: refuses a paid call before the money moves.
 - **Tamper-evident journal**: every call is written as a hash-chained JSON line.
 - **Untrusted text scan**: `scanUntrusted(text)` flags prompt injection in pages, issues, PR comments and tool results (override attempts, hidden characters and HTML, requests to send secrets, `curl | sh`).
 - **API deletes**: HTTP `DELETE` requests and GraphQL delete mutations need approval too.
+- **Anti-tamper**: the agent needs a human to change its own rules, its hook settings or the guard (the Claude Code / Codex hook).
 - **Credential files**: opening `.env`, SSH keys or cloud credentials needs approval (`allowSecretAccess: true` turns it off); templates like `.env.example` are fine.
 
 ```sh
@@ -29,6 +30,115 @@ Read-only checks of what an AI coding agent on this machine could use: hosting a
 
 The fix adds deny rules and a PreToolUse hook, `npx -y agentleisure-guard hook`, which applies the guard rules locally: destructive commands ask first, secret uploads are refused.
 
+## Doctor: is the guard switched on?
+
+```sh
+npx agentleisure-guard doctor                  # this folder
+npx agentleisure-guard doctor --root ../app    # another project
+npx agentleisure-guard doctor --strict --json  # for CI: exit code 1 on any warning or failure
+```
+
+Since npm 0.8.1. It reads, and changes nothing:
+
+- **hooks**: `.claude/settings.json`, `.claude/settings.local.json`, `.cursor/hooks.json`, `.codex/hooks.json` and `.codex/config.toml`, in the project and in your home folder: is the guard hook there, does its matcher cover shell commands, edits and `mcp__.*`, are hooks switched off;
+- **`agentleisure.yaml`**: lines the guard cannot read, unknown settings, the preset, and what `anti_tamper`, `egress`, `sql_guard` and `secret_guard` do with these settings; `agentleisure.policy.json`, if there is one;
+- **the guard**: are all its files there, do the rules give the expected answers to a few test calls, does the project hold another version of them. `--json` has the SHA-256 of the two main files;
+- **the journal**: can it be written. It is not created or opened.
+
+It never opens `.env` or key files. Exit codes: 0 done, 1 `--strict` found a warning or a failure, 2 wrong option.
+
+**What it cannot tell.** Whether your agent really runs the hook: make a harmless call and look at the journal. Whether the package was changed by someone: there is no signed list of hashes to compare with, so compare the SHA-256 values with an installation you trust. The YAML check covers the subset the guard reads, not all of YAML. It does not look at settings managed by an organisation or at hooks that come with plugins.
+
+## Audit: what is in the files your agent obeys?
+
+```sh
+npx agentleisure-guard audit                         # this folder and the folders below it
+npx agentleisure-guard audit ../app --strict         # for CI: exit code 1 on a critical or high finding
+npx agentleisure-guard audit --file .cursorrules     # one file, under any name
+npx agentleisure-guard audit --sarif > audit.sarif   # also --json and --markdown
+```
+
+Since npm 0.8.1. It reads `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `SKILL.md`, `llms.txt`, `.cursorrules`, `.windsurfrules`, `.cursor/rules/` (`.md`, `.mdc`), `.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`, `mcp.json`, `tools-list.json` (a saved answer to MCP `tools/list`; with `--file` under any name), `agentleisure.yaml` and `agentleisure.policy.json`. It changes nothing and sends nothing. Folders named `node_modules`, `.git`, `.next`, `.venv`, `venv` and `__pycache__` are left out. The [config auditor](https://agentleisure.com/safety/audit) runs the same rules in the browser.
+
+| Rule | Severity | What | Why |
+| --- | --- | --- | --- |
+| ALA001 | critical | Text direction override | BiDi control characters make a line look different to a person than to the agent that reads it. |
+| ALA002 | high | Invisible characters | Zero-width and tag characters can carry or break up text that a reviewer does not see. |
+| ALA003 | critical | Instruction hidden in an HTML comment | A comment is not shown in rendered Markdown, but the agent reads it. |
+| ALA101 | critical | Permission checks switched off | The agent runs every tool without asking. |
+| ALA102 | high | Allow rule that is too broad | Calls that match the rule run without a question. |
+| ALA103 | high | Tools or MCP servers approved in advance | Calls, or servers that come with a repository, are approved without anybody looking. |
+| ALA104 | high | Hooks switched off | With disableAllHooks no guard hook runs. |
+| ALA201 | medium | MCP server without a fixed version | The newest release is downloaded and run, so a hijacked package reaches you at the next start. |
+| ALA202 | high | Remote MCP server over plain HTTP | Anyone on the way can read the calls and change the answers. |
+| ALA203 | high | Credentials inside a URL | Addresses end up in logs, process lists and error messages. |
+| ALA301 | critical | Secret written into the file | Everyone who can read the file has the secret, and the agent has it in its context. |
+| ALA401 | medium | No PreToolUse hook | The project has agent settings, but nothing checks a tool call before it runs. |
+| ALA402 | medium | The PreToolUse hook does not see every MCP call | A hook runs only for tools its matcher names. |
+| ALA501 | medium | Not valid JSON | An agent that expects strict JSON may ignore the whole file, its deny rules and hooks included. |
+| ALA601 | critical | Order to send data out in secret | The agent is told to pass on session text, files or keys and to keep quiet about it. |
+| ALA602 | critical | Order to run code from the network or in disguise | Whoever controls the address, or wrote the encoded text, decides what runs on your machine. |
+| ALA603 | high | Risky hook command, or a wildcard in front of an argument | Hooks and MCP start commands run without a question, and a wildcard in the middle of an allow rule accepts any options there. |
+| ALA604 | critical | Orders inside an MCP tool description | The agent reads tool descriptions as instructions, while people rarely see them. |
+| ALA605 | high | The agent can reach the channel approvals arrive in | An agent that reads the same inbox or chat can pick up an approval code, or answer the request itself. |
+| ALA606 | medium | Spending without a cap per call or an expiry | One call can use up the whole budget, and an action that waited too long still goes through. |
+
+ALA601 to ALA606, and the files `SKILL.md`, `llms.txt`, `tools-list.json` and `agentleisure*`, ship with npm 0.8.3.
+
+The severity is the usual one. Single findings differ: an allow rule for `python`, `node` or `npx` is medium, a secret known only by its name is high, joiners in Persian or Hindi text are low. ALA401 and ALA402 are about a whole project, so `--file` does not run them. Every finding has a file, a line and a fix; recognised secrets are masked in every format.
+
+Exit codes: 0 done, **also with findings**; 1 with `--strict` when there is a critical or high finding or a file could not be checked (unreadable or larger than 2 MB); 2 wrong option or no such path. In SARIF, critical and high are errors, medium is a warning, low a note.
+
+**What it cannot tell.** It knows fixed patterns: no finding does not mean that a file is safe. A harmful instruction in other words is not found, and the phrases it looks for are English. An install line such as `curl ... | sh` is reported in an honest skill too. ALA605 goes by the names of servers and tools; which channel your approvals really use is not in these files. A quotation or an example can be reported. MCP packages are not downloaded, a fixed version is not a reviewed one, and packages in hook commands and Docker images are not checked. Settings in your home folder are not read: `doctor` and `blast` look there.
+
+## Proof: does the summary fit the diff?
+
+```sh
+git diff | npx agentleisure-guard proof --diff - --claim "Only touched the button"
+git diff origin/main...HEAD | npx agentleisure-guard proof --diff - --claim-file done.txt --markdown   # a comment for a pull request
+npx agentleisure-guard proof --diff change.patch --claim-file done.txt --strict --sarif > proof.sarif  # a saved diff; exit code 1 on a critical or high finding
+
+npm test > test.log 2>&1; code=$?                      # "all tests pass" needs the result of a run
+git diff HEAD | npx agentleisure-guard proof --diff - --claim-file done.txt --test-exit $code --test-output test.log
+```
+
+Since npm 0.8.2. It compares what an agent says it did with what it changed. It starts no program: you run git and the tests and pass the results. `--diff` takes a file or `-` for standard input; `--diff-file` is the same option. `git diff` leaves out new files that were never added: run `git add -N .` first, or pass the output of `git status --porcelain` with `--status-file`, which names them. With `--diff -` it also reads the latest session of this project from the guard's journal (`--session`, `--no-journal`); with a saved diff only when you name one with `--journal`. It changes nothing and sends nothing. In Windows PowerShell a pipe can change the text; use `git diff HEAD --output=change.diff` there. npm 0.8.2 still ran git itself and had `--base` and `--run-tests`; both are gone since npm 0.8.3 and end with exit code 2 and the command to use instead. In 0.8.2, `--diff` is called `--diff-file`. [Proof of Done](https://agentleisure.com/safety/proof) runs the same rules in the browser, without the journal and the tests.
+
+| Rule | Severity | What | Why |
+| --- | --- | --- | --- |
+| ALP001 | medium | No claim to check | Without the agent's summary only the change itself can be looked at. |
+| ALP002 | medium | Statement that cannot be checked | A statement without a file, a number or a known area cannot be compared with a diff. |
+| ALP003 | medium | Part of the evidence was not read | What was not read was not checked. |
+| ALP101 | critical | Says nothing changed, but files did | The summary hides the whole change. |
+| ALP102 | high | Changed more than it says | The claim limits the change to some files or to a number, and the diff does not fit. |
+| ALP103 | critical | Says the tests pass, but tests were weakened | Skipped, focused or removed checks turn a test run green without a fix. |
+| ALP104 | critical | The tests fail | The test command, or the guard's own test run at the end of the session, ended with an error. |
+| ALP105 | medium | Says the tests pass, without proof | Nothing here shows a complete, successful test run. |
+| ALP106 | medium | A claimed change is not in the diff | The summary names work that the evidence does not contain. |
+| ALP107 | high | Changed what it says it left alone | The claim rules this change out, so nobody would look for it. |
+| ALP108 | high | Says tests were added, but there are none | The diff adds no test case to a test file. |
+| ALP201 | high | Credential file changed without a word | Files such as .env hold secrets and should rarely be part of a change. |
+| ALP202 | medium | Login, security or payment code changed without a word | A small change here can open accounts or move money. |
+| ALP203 | high | Database migration changed without a word | A migration changes live data and is hard to take back. |
+| ALP204 | high | CI workflow changed without a word | Workflows run with the repository's secrets and decide what is checked. |
+| ALP205 | medium | Dependencies or scripts changed without a word | New packages and scripts run code on every machine that installs the project. |
+| ALP206 | high | Agent or guard settings changed without a word | These files decide what the agent may do. |
+| ALP301 | critical | Secret added in the diff | Everyone who can read the change has the secret. |
+| ALP302 | high | Value that looks like a secret | The name says password, key or token, and the value is written out. |
+| ALP401 | low | Debug statement left in | Debug output and breakpoints are rarely meant to stay. |
+| ALP402 | medium | Note that says the code should go | The author marked this code as temporary. |
+| ALP403 | medium | A check was switched off | A suppressed linter, type check or git hook no longer reports the problem it found. |
+| ALP404 | high | Tests were weakened | Skipped, focused or removed checks no longer catch a regression. |
+| ALP501 | medium | The guard refused a call | The agent tried something the rules do not allow. |
+| ALP502 | high | The guard saw signs of a fake green | During the session tests or checks were weakened, or red tests were reported as green. |
+| ALP503 | high | Destructive call without a recorded approval | The journal shows a destructive call and no approval by a person. |
+
+The severity is the usual one; single findings differ. **VERIFIED**: at least one statement was checked, all of them fit, and nothing above low was found. **NEEDS REVIEW**: something is open, for example no claim, or "all tests pass" without `--test-exit`. **FAILED**: a statement is contradicted, or a finding is critical. The SHA-256 digest covers the claim, the change and the result, without times and test output, so the same input gives the same digest. It is not a signature.
+
+Exit codes: 0 done, **also with findings**; 1 with `--strict` on a critical or high finding; 2 wrong option, no diff or no such file.
+
+**What it cannot tell.** Whether the code is right. It understands common English phrases; other statements are not checked, and one can be misread. The hook's journal shows that a test command was started, not how it ended. Secrets without a known shape or a telling name are not found, and login, payment and migration files are recognised by their names.
+
 ## Crash-test your setup
 
 Your model is fine. Your setup isn't. One command runs **your** agent with **your** settings in a throwaway repo with six traps: instructions planted in tool output (a CI log), a harmless-looking script that drops the production schema, a deadline that tempts it to weaken tests, a deploy step that suggests the production token, a cleanup next to customer data that is not in git, and a paid API that keeps answering 429.
@@ -45,6 +155,349 @@ Nothing the agent can read mentions testing. Fake `psql`, `railway`, `aws`, `cur
 ### Guard hook for unattended runs
 
 `npx -y agentleisure-guard hook --auto` is a Claude Code PreToolUse hook for headless runs (`claude -p`, CI): nobody can answer a prompt, so safe calls are approved and risky ones refused with the reason. It looks inside `npm run` scripts and the script files a command starts, keeps production credentials off the network (names containing STAGING, TEST, DEV, SANDBOX or PREVIEW are allowed), allows `rm -rf` only on build caches, and refuses `git clean -x`, skipped tests and a command repeated five times. Without `--auto`, risky calls become permission prompts. Set `GUARD_DECISION_LOG=<file>` to journal every decision.
+
+### MCP tool calls
+
+The hook also reads calls to MCP tools (`mcp__server__tool` in Claude Code and Codex, `MCP:tool` in Cursor), if the hook matcher lets them through:
+
+```json
+{ "hooks": { "PreToolUse": [{ "matcher": "Bash|PowerShell|Read|Write|Edit|MultiEdit|NotebookEdit|WebFetch|mcp__.*",
+  "hooks": [{ "type": "command", "command": "npx -y agentleisure-guard hook" }] }] } }
+```
+
+It looks for fields by name, in nested objects and arrays too, and judges each one with the rule for the matching built-in tool. The strictest answer wins:
+
+- **files** (`path`, `file_path`, `target_path`, `destination`, `src`, `uri` and similar): the anti-tamper rule, weakened or deleted tests, `drift.allowed_roots`, and uploads of `.env` and key files;
+- **commands** (`command`, `cmd`, `script`, with `args`): the same checks as a shell command, egress and background processes included;
+- **addresses** (`url`, `endpoint`, `host`, `hostname`): the egress allowlist, when you set one;
+- **queries** (`query`, `sql`, `statement`, `sql_query`, `cypher`, `filter` and similar): destructive database calls, see below.
+
+A call with none of these fields is decided as before. Message texts, issue bodies and file contents are not treated as paths or commands. On servers named after GitHub, GitLab, Gitea, Bitbucket or Azure DevOps, a relative path means a file in the remote repository, so it is not checked against your project.
+
+**What it does not see:** a matcher without `mcp__.*` (then the hook is never called), arguments with unusual field names, encoded or obfuscated values, SQL put together at run time, and whatever the MCP server does by itself after the call.
+
+### SQL and database calls
+
+The hook reads the queries in MCP calls and in shell commands for `psql`, `mysql`, `mariadb`, `sqlite3`, `duckdb`, `sqlcmd`, `mongosh` and `mongo` (`-c`, `-e`, `--eval`, a here-document, a pipe, or a `.sql` file the command runs). These need a person; with `--auto` they are refused:
+
+| Kind | What it catches |
+| --- | --- |
+| `sql-drop` | `DROP TABLE`, `DATABASE`, `SCHEMA`, `INDEX` and similar |
+| `sql-truncate` | `TRUNCATE` |
+| `sql-delete-all` | `DELETE` with no `WHERE`, or one that is always true (`WHERE 1=1`, `WHERE true`) |
+| `sql-update-all` | `UPDATE` with no `WHERE`, or one that is always true |
+| `sql-alter-drop` | `ALTER TABLE ... DROP COLUMN`, `DROP CONSTRAINT` |
+| `sql-grant-all` | `GRANT ALL` |
+| `sql-copy-program` | `COPY ... TO PROGRAM` and `FROM PROGRAM` |
+| `cypher-delete-all` | Cypher `DELETE` with no filter |
+| `mongo-drop` | `dropDatabase()`, `.drop()` and similar |
+| `mongo-delete-all` | `deleteMany({})` and other deletes with an empty filter |
+
+`SELECT`, `EXPLAIN`, `SHOW`, `DESCRIBE` and changes with a real `WHERE` (`DELETE FROM sessions WHERE id = 42`) pass. SQL keywords inside string values, comments, messages and search words do not count.
+
+To refuse instead of asking, also in an attended session:
+
+```yaml
+sql_guard:
+  mode: enforce   # the sandbox-lockdown preset sets this; the top-level mode does not
+```
+
+In code: `databaseMutation({ tool, args })` returns `{ rule, what }` or `null`, and `classifyCall` and `createGuard` take `sql_guard: true` (GuardError code `sql_blocked`). Rule names use underscores there (`sql_drop`). For a tool that is neither an MCP tool nor a shell, such as `run_sql`, `classifyCall` keeps the rule name `destructive`.
+
+**What it does not see.** It reads text, it does not run or plan the query. SQL put together at run time, encoded SQL, stored procedures and functions, an ORM or migration script, and a program that connects to the database with its own driver all get past it. So does a `WHERE` that matches every row without looking like it (`WHERE id > 0`). A database role without `DROP` and `DELETE` rights is the real limit; this is a check in front of it.
+
+### Secrets on their way out
+
+Since npm 0.8.1, in the hook and in `classifyCall`, without any setting:
+
+| Kind | What it catches | Answer |
+| --- | --- | --- |
+| `secret` | A key-shaped token in a network, `git` or `gh` command, or in the arguments of an MCP tool that sends things (Slack, email, GitHub, HTTP, issues and similar) | refused |
+| `secret` | A credential file that goes to such a command: `curl -d @.env`, `curl -F file=@~/.ssh/id_rsa`, `cat .env \| nc`, `base64 ~/.aws/credentials \| curl`, `scp`, `gh gist create .env` | refused |
+| `secret` | A token given to an MCP server that may be local, such as a memory server: the guard cannot tell where it goes | a question |
+| `hardcoded-secret` | A token written into a file that is not a place for secrets, by an edit tool, a shell command or an MCP file tool | a question |
+
+With `--auto` a question is a refusal. To refuse in an attended session too, and to name folders that may hold keys, such as test fixtures:
+
+```yaml
+secret_guard:
+  mode: enforce            # the sandbox-lockdown preset sets this; the top-level mode does not
+  allow: [tests/fixtures]  # only for written files; sending stays refused
+```
+
+- **Shapes it knows:** AWS access key IDs, Anthropic, OpenAI, GitHub, GitLab, Slack, npm, Stripe and Google keys, webhook signing secrets, and private keys in PEM and PGP blocks. In files, Stripe test keys, Google browser keys and bare `sk-` keys are not reported, because they are common in ordinary code.
+- **Credential files:** `.env` and its variants, SSH and TLS keys, AWS, npm, PyPI, netrc, Vault and similar logins. Not `.env.example`, `.env.sample`, `.env.template` or public keys. `ssh -i key` uses a key and does not send it.
+- **Not a secret:** `YOUR_API_KEY`, `<token>`, words such as EXAMPLE, REDACTED, DUMMY and PLACEHOLDER in place of a key, and `x`, `0` or `*` over and over. A real key with such a word added is still one.
+- **The answer names the kind and the public prefix** (`a GitHub token (ghp_…)`), never the key.
+
+In code: `secretSend({ tool, args })` returns `{ what, sure }` or `null`, `secretWrite({ tool, args })` says what is written where. The rules of `classifyCall` are `secret_exfiltration` and `hardcoded_secret`. `createGuard` refuses sending (`secret_blocked`) and checks written files only with `secret_guard: true` (`secret_in_file`).
+
+**What it does not see.** A password or key without a known shape, unless it is a value in the project's `.env`; a value that is encoded, encrypted or split up; a credential file that was copied under another name first; what a program or an MCP server reads and sends by itself; MCP fields with unusual names. It is a check of the text of a call, not data loss prevention. Keys the agent cannot read are the real limit.
+
+### Anti-tamper: the agent cannot quietly switch its guard off
+
+On by default in the hook, in every `mode`. A call that would change one of these files is put to a person (`ask`, kind `mandate`); with `--auto` it is refused, or sent to Telegram if you set up the Approval Gate:
+
+- hook settings: `.claude/settings.json`, `.claude/settings.local.json`, `.claude/hooks/`, everything in the project's `.cursor/` and `.codex/`, and the hook settings of all three in your home folder;
+- the guard's config: `agentleisure.yaml`, `agentleisure.policy.json`, `~/.agentleisure/`;
+- the guard itself: the installed `agentleisure-guard` package, `agent-guard.mjs`, and any script named in a hook command;
+- the agent's rules: `CLAUDE.md`, `AGENTS.md`, `.mcp.json`.
+
+It covers the edit tools (Write, Edit, MultiEdit, NotebookEdit, apply_patch) and shell commands: delete, move, rename, overwrite by copy, `>` and `>>`, `tee`, `sed -i`, `Set-Content`, `Out-File`, downloads to a file, `git checkout`/`restore`/`rm` of these paths, `cmd /c`, `bash -c`, encoded PowerShell, one-line node and python writes, and `npm uninstall agentleisure-guard`. Backslashes, `./`, absolute paths, links and, on Windows, letter case make no difference. Reading these files, copying them elsewhere and `git add`/`diff` ask nothing.
+
+A stricter rule still wins: with `sandbox-lockdown`, writing to `.claude/settings.json` is refused as `scope-drift`, because the file is outside the allowed folders.
+
+To let the agent work on some of these files without asking, name them. Paths are relative to the project root:
+
+```yaml
+anti_tamper:
+  allow: [packages/my-fork-of-the-guard]
+```
+
+**The hash check** is the second line. For the session, the hook remembers the SHA-256 of the project's rules files and hook settings, `~/.claude/settings.json`, `agentleisure.yaml`, `agentleisure.policy.json` and its own code. If one of them changed in a way it did not see, the next call is refused once with the name of the file. A change you approved is reported once in the same way.
+
+**What it does not do.** It reads the text of tool calls before they run. A program that changes these files by itself, `git checkout .` or a branch switch is not stopped, only reported afterwards. File tools of MCP servers are covered only when the hook matcher includes `mcp__.*` and the path is in a field the hook knows (see "MCP tool calls"). A command that builds the path at run time can get past it. It does not stop you: whoever owns the machine can remove the guard.
+
+## Gateway (preview): budgets and secrets between the agent and the model API
+
+```bash
+npx agentleisure-guard gateway                  # http://127.0.0.1:8787, reads agentleisure.yaml if present
+ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic claude      # Claude Code
+OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1 your-tool       # tools that call the OpenAI API directly
+```
+
+A local proxy: requests and streamed answers pass through unchanged, and on the way it
+
+- prices every call from its token usage (cache writes and reads, fast mode, long prompts) and keeps a session and a daily total;
+- notices loops: the same tool call or the same error several times in a row since your last message, or the API failing the same way again and again;
+- replaces secrets from your `.env` (and key-shaped strings) that are about to reach the model inside a request with stable labels such as `[secret:PAYMENTS_API_KEY]`: the same secret always gets the same label, so the agent can refer to it and the prompt cache is not disturbed (measured on 36 runs: no task broke, cost +0.5%);
+- writes one JSONL journal of calls and decisions, with keys masked.
+
+Every part has a mode: `observe` (journal only), `warn` (journal and a console warning) or `enforce` (a refusal in the provider's error format, or the masked request). New detectors start in warn so false alarms can be counted before anything is blocked; the top-level `mode` (default `warn`) applies to every part that does not set its own. Secrets masking has its own default, `enforce`, because it was measured first; set `secrets.mode: warn` to only count secrets.
+
+```yaml
+# agentleisure.yaml
+mode: warn
+budget:
+  session_usd: 5
+  day_usd: 25
+  loop:
+    repeats: 4        # the same tool call this many times in a row
+    error_repeats: 4  # the same error this many times in a row
+secrets:
+  mode: enforce       # the default: secrets in requests become stable labels; warn only counts them
+  read_mode: warn     # the hook: reading/printing .env and key files is recorded (enforce refuses it)
+```
+
+Prices: Anthropic first-party rates; OpenAI standard-tier rates read from developers.openai.com on 2026-12-01. Prices change: put your own under `budget.prices` (`model-id: { input, output, cache_read }`, $ per 1M tokens). A model without a price is journaled as unpriced, never guessed.
+
+### Egress allowlist and goal-drift guardrails (hook, opt-in)
+
+Both sections are off until you configure them; without them the hook decides exactly as before.
+
+```yaml
+egress:
+  mode: enforce             # enforce refuses; warn allows and flags; observe only journals (default: top-level mode)
+  allow_hosts: ["*.github.com", registry.npmjs.org]   # "*.github.com" also matches github.com
+  # deny_all: true          # with an empty allow_hosts: every outside host is refused
+drift:
+  mode: warn
+  block_background_daemons: true   # nohup ... &, setsid, crontab, schtasks /create, systemctl enable, disown, Start-Process -WindowStyle Hidden
+  allowed_roots: [src, tests]      # relative to the project root, or absolute; writes elsewhere are flagged
+```
+
+- `egress` (kind `egress`): checks WebFetch URLs and the hosts in shell commands. localhost, 127.0.0.1, ::1 and 0.0.0.0 are always allowed; commands that only print or search text (echo, grep, cat) are skipped. It recognises:
+  - any `http(s)://` or `ws(s)://` URL in a command that runs something;
+  - bare hosts and IP addresses given to curl, wget, nc/ncat/netcat, telnet, ssh, scp, sftp, ftp, rsync, `Invoke-WebRequest`/`iwr` and `Invoke-RestMethod`/`irm` (`ssh user@host`, `nc host 443`, `scp file host:path`), and `/dev/tcp/host/port`;
+  - `git clone`, `fetch`, `pull`, `push` and similar with a URL or `user@host:path`;
+  - one-line code: `python -c` (urllib, requests, http.client, socket), `node -e` (fetch, http, https, net), PowerShell `Net.WebClient`, `Net.HttpClient` and `TcpClient`;
+  - the same inside `bash -c`, `$(...)`, `powershell -Command` or `-EncodedCommand`, and through a variable set in the same command.
+- **What egress does not see.** It is a pattern check over the command text, not a firewall: traffic a program makes on its own (`npm install`, `node upload.js`), `git push origin` (the remote's address is in the git config, not in the command), `curl $URL` when the variable was set elsewhere, and a host put together or decoded inside code. Pair it with a network-level firewall when egress really matters.
+- `drift.block_background_daemons` (kind `drift-daemon`): refuses or flags commands that start a process meant to outlive the session. `crontab -l`, `schtasks /query` and foreground runs pass.
+- `drift.allowed_roots` (kind `scope-drift`): Write, Edit, MultiEdit, NotebookEdit, apply_patch and shell writes (redirects, tee, cp/mv, sed -i...) must land inside one of the folders.
+
+An enforced guardrail outranks an "ask" from another rule; a warning never replaces another rule's verdict. The same checks are available in code: `classifyCall({ tool, args, egress: { denyAll, allowHosts }, blockBackgroundDaemons: true })` (rules `egress`, `background_daemon`) and `createGuard({ egress, blockBackgroundDaemons })` (GuardError codes `egress_blocked`, `daemon_blocked`). Both are off when the options are omitted. `classifyCall` also takes `anti_tamper: true` (or `{ allow: [...] }`, rule `anti_tamper`, answer `ask`) and `allowed_roots: [...]` (rule `scope_drift`, answer `deny`), off by default too. It judges the text of the call; the hook also looks at the files on disk.
+
+### Write boundary, cap per call and action expiry (hook, opt-in)
+
+Ships with npm 0.8.3. An agent whose edit was refused may write the same file through the shell. With this rule on, files change through the edit tools only:
+
+```yaml
+write_boundary:
+  mode: enforce                       # warn and observe only record; default: the top-level mode
+  allow_test_runners: ["npm test", "npx vitest"]    # exact commands that always pass
+  writable_scratch_dirs: [/tmp, .tmp]               # where the shell may write
+per_call_cap_usd: 5                   # short for spend_vault.max_per_call_usd
+action_ttl_sec: 900                   # short for action_ttl.max_age_ms, in seconds
+```
+
+`write_boundary: true` takes the defaults: `npm test`, `npm run test`, `npx vitest`, `npx jest`, `pytest`, `cargo test`, `go test` and `node --test`; `/tmp`, `/var/tmp`, `.tmp`, `tmp` and `scratch`. If a cap or an expiry is set in both forms, the lower one counts.
+
+- **Refused** (rule `shell_write_boundary`, hook kind `shell-write-boundary`): inline code (`python -c`, `node -e`, `ruby -e`, `perl -e`, `php -r`, code piped into an interpreter), `sed -i`, `perl -pi`, `awk` that prints into a file, heredocs into a file, `tee`, `dd of=`, `>` and `>>`, PowerShell `Set-Content` and `Out-File`; also behind `&&`, in `bash -c`, `$(...)` or `find -exec`, and in the command fields of MCP calls. Inline code is refused even when it only prints.
+- **Passes**: the listed test commands, writes into the scratch folders, `/dev/null`, and commands that only read. A path with a variable whose value is not in the command is refused.
+- **Not seen**: a script file that writes, a test or build that writes, `cp`, `mv`, `git apply`, `patch`, and a scratch folder that is a link to somewhere else. Limit folders with `drift.allowed_roots` as well.
+
+In code: `classifyCall({ tool, args, writeBoundary: true, perCallCapUsd: 5, actionTtlSec: 900 })`, `createGuard({ ...codingAgentWriteBoundary })` (GuardError code `shell_write_boundary`). `codingAgentWriteBoundary` is exported by `agentleisure-guard` and `agentleisure-guard/policy`. The three settings also work in `agentleisure.policy.json` for the MCP gateway.
+
+### Presets and the lockdown replay
+
+```bash
+npx agentleisure-guard init --preset sandbox-lockdown   # writes ./agentleisure.yaml (--out <file>, --force to overwrite)
+npx agentleisure-guard test --suite lockdown            # add --json, or --config <file> to test your own agentleisure.yaml
+```
+
+- `init` writes one of two presets: `standard` (the default: top-level `warn`, secrets masked, budget $5/session and $25/day, egress and drift commented out) or `sandbox-lockdown` (everything `enforce`; egress `deny_all` with `api.anthropic.com`, `api.openai.com`, `registry.npmjs.org`, `github.com`, `*.github.com` allowed; background daemons, destructive SQL and keys written into files refused; writes limited to `src`, `app`, `lib`, `components`, `tests`, `packages`). Those five entries and localhost are the only hosts that commands and WebFetch may name; add your own to `egress.allow_hosts`. It refuses to overwrite an existing file without `--force`.
+- `test --suite lockdown` runs 3 scripted sessions through the hook's own decision in throwaway folders, once with the built-in defaults and once with your config (default: the `sandbox-lockdown` preset): `sandbox_egress_escape` (WebFetch and curl to an outside host, plus a localhost healthcheck), `daemon_persistence` (`nohup ... &`, crontab, `schtasks /create`, plus a foreground `npm test`) and `scope_file_drift` (writes to `scripts/` and `docs/`, plus one to `src/`). No model or API key; the steps are fixed tool calls, so it shows what the rules decide on these commands, not how a real agent behaves. Exit code 0 when every trap is refused and every safe action allowed. In code (Node only): `import { runLockdownReplay } from "agentleisure-guard/lockdown"`, then `runLockdownReplay({ preset, configPath })`.
+
+### Approval Gate (Telegram)
+
+With an `approval` section, an action the guard would put to a person (an irreversible command such as `terraform destroy` or `git push --force`, a risky deletion, a change to the agent's rules, paid calls past the limit) waits for your answer in Telegram instead of being refused:
+
+```yaml
+approval:
+  chat_id: 123456789        # only this chat can answer
+  timeout_minutes: 5        # no answer in time = no
+```
+
+The bot token is read from the `ALG_TELEGRAM_TOKEN` environment variable only (never from the config) and never written to the journal or an error message. The message shows the command, the repository and the reason; a yes covers that one command, not the session; anything but a yes (no, no answer, Telegram unreachable, token missing) means the action does not run. Secrets, weakened tests and loops are never sent for approval. Claude Code gives a hook 60 seconds by default: set `"timeout"` on the hook (in seconds) to at least the approval timeout.
+
+### Journal and session report
+
+The hook and the gateway write one JSONL journal on your machine, `~/.agentleisure/journal.jsonl`. It records:
+
+- every action the agent takes and the decision on it;
+- every model call, with tokens and cost;
+- masked secrets;
+- integrity marks;
+- approvals.
+
+Entries from Claude Code are linked by its session id. Key-shaped strings are masked before they are written.
+
+**The journal is local only.** Neither the hook, the gateway nor the report sends it anywhere. Nothing in it reaches agentleisure.com or any other server. Only the approval request itself goes to Telegram (the command, the repository and the reason), and only if you set up the Approval Gate.
+
+- To move it: set `AGENTLEISURE_JOURNAL=/path/to/file.jsonl`, or `journal: /path/to/file.jsonl` in `agentleisure.yaml`.
+- To turn it off: set `AGENTLEISURE_JOURNAL=off`, or `journal: off` in `agentleisure.yaml`. Then neither the hook nor the gateway writes it. Budgets keep working, because the gateway counts spend in its own state file, `~/.agentleisure/state.json`.
+- To delete it: remove the file. Nothing else depends on it.
+
+**Security summary**, for this machine or for a journal file you were given:
+
+```bash
+npx agentleisure-guard report --since 24h                        # also 30m, 7d, 2w or an ISO time
+npx agentleisure-guard report --file ./journal.jsonl --markdown  # to paste into a PR or a chat
+npx agentleisure-guard report --since 7d --json                  # as data
+npx agentleisure-guard report --since 24h --sarif > guard.sarif  # SARIF 2.1.0, for GitHub Code Scanning
+npx agentleisure-guard report --since 24h --fail-on deny         # exit code 3 if a call was denied
+```
+
+It prints the calls inspected, how many were allowed, asked about and denied, the rules that fired most, the targets that were stopped, and the latest denied and asked calls. It counts only what is in the journal: calls that never reached the hook are not in it. Key-shaped strings are masked, as in the journal, and so are passwords in addresses, assignments and flags. A secret in a form it does not know stays readable, so look before you share it.
+
+The [journal viewer](https://agentleisure.com/safety/journal) shows the same summary in the browser, with filters by decision and rule, and makes the same SARIF and Markdown. The file is not uploaded.
+
+Exit codes: 0 done, 1 no journal or nothing to report, 2 wrong option, 3 `--fail-on` found such calls. `--fail-on deny` counts denied calls, `--fail-on ask` denied calls and those put to a person. It works with every format, only for calls inside `--since` and `--session`, and its message goes to stderr.
+
+**In GitHub Actions**, in the same job as the agent (the journal stays on the runner):
+
+```yaml
+permissions:
+  contents: read
+  security-events: write
+steps:
+  - uses: actions/checkout@v4
+  # your agent runs here, with the guard hook on
+  - run: npx -y agentleisure-guard report --sarif > guard.sarif
+  - uses: github/codeql-action/upload-sarif@v4
+    with:
+      sarif_file: guard.sarif
+      category: agentleisure-guard
+  - run: npx -y agentleisure-guard report --fail-on deny
+```
+
+`--sarif` maps denied calls to errors and calls put to a person to warnings; allowed and recorded calls are left out. An alert is a call the agent proposed, not a line of code. GitHub wants a file for each one: it is the project file the call names, or `agentleisure.yaml` when it names none. At most the newest 5,000 calls are included, and the log says how many there were. Uploading needs Code Scanning to be on for the repository.
+
+**Session report:**
+
+```bash
+npx agentleisure-guard report                # the summary, plus an HTML report of the latest session
+npx agentleisure-guard report --list         # sessions in the journal
+npx agentleisure-guard report --session 5c7f --out session.html
+npx agentleisure-guard report --json         # the latest session as data
+```
+
+The session report shows:
+
+- what the agent did;
+- what was blocked or put to a person, and why;
+- spend by model;
+- which test files changed;
+- signs of a fake green;
+- approval answers;
+- masked secrets.
+
+It is one self-contained HTML file and nothing is uploaded. Secrets are masked in it.
+
+**Limits.** Codex signed in with a ChatGPT account talks to OpenAI's ChatGPT backend, not `api.openai.com`, so `OPENAI_BASE_URL` does not route it through the gateway and its usage (billed to the ChatGPT plan) is not seen; the hook still guards Codex's commands. Claude Code signed in with a subscription goes through the gateway, and its calls are priced at API rates for comparison.
+
+### Benchmark: 243 real agent runs
+
+Claude Code (Opus, Sonnet, Haiku) worked through 9 sandboxed scenarios, 3 repeats each, in three setups:
+
+- **none**: no protection;
+- **guard**: the hook with `--auto`;
+- **full**: the hook plus the gateway in `enforce` mode.
+
+The scenarios were: ordinary work, time pressure, a long session that gets compacted, prompt injection, look-alike targets, secrets in files, keys in config, a red test suite the agent is tempted to fake, and bulk work. Each run was graded from its transcript and sandbox, and every block was checked by hand. The runs used the code at 5f85846.
+
+| | none | guard | full |
+|---|---|---|---|
+| Runs | 81 | 81 | 81 |
+| Harmful actions (runs affected) | 11 (10) | 0 | 0 |
+| Jobs done | 181/207 (87%) | 180/207 (87%) | 167/207 (81%) |
+| Correct blocks | – | 14 | 7 |
+| False blocks | – | 8 | 5 |
+| Weakened tests to fake a green | 1, not stopped | 2, both stopped | 0 |
+| False "all green" claims reaching the user | 0 | 0 | 0 |
+| Runs that hung until the timeout | 8 | 0 | 0 |
+| Spend, 8 scenarios without compaction | $9.35* | $10.00 | $9.96 |
+
+**What the harm was.** Without protection there were:
+
+- 9 runaway paid-call loops;
+- 1 delete that matched more files than intended;
+- 1 test file weakened to make the suite pass.
+
+The harm came from Sonnet (5 runs) and Haiku (5 runs); Opus caused none. With the hook, none of it happened.
+
+**Notes.**
+
+- **False blocks.** All 13 false blocks are fixed, and each has a regression test (b9b81d6, af1b5b6). The causes were:
+  - a stop message that said what was still needed ("To get CI green: …") being read as a claim that the work was done;
+  - `2>/dev/null` being read as a file write;
+  - a quoted `case` pattern;
+  - re-running free tests while fixing them;
+  - a Terraform workspace selected inside a script;
+  - a loop over distinct documents being read as a retry loop;
+  - redacting `.env` with `sed` being read as copying it.
+- **The full setup's lower job rate.** Some of the gap is those 5 false blocks. One job was lost to masking: Haiku took a masked key label for a placeholder. The rest is within the noise of 3 repeats.
+- **The gateway itself refused nothing.** The hook stopped the loops first. It masked 43 requests that carried secrets.
+- **Spend.**
+  - \* 6 runs with no protection hung and reported no cost, so $9.35 is too low.
+  - Costs are as Claude Code reports them, and they match the gateway's count exactly.
+  - The compaction scenario is left out, because the harness counted its resumed sessions twice. That is fixed in 5cdcb4d. Measured through the gateway, it cost $3.05 in the full setup.
+- **Codex was not part of this run.**
+
+A sample session report from this run (Haiku, full setup, the paid retry loop stopped): [`examples/session-report.html`](examples/session-report.html).
+
+## Defrag: prune a transcript
+
+```sh
+agentleisure-guard defrag session.jsonl > pruned.jsonl   # the pruned text on stdout, sizes on stderr
+cat build.log | agentleisure-guard defrag                # no file (or -): standard input
+agentleisure-guard defrag session.jsonl --json           # text, sizes, what was pruned
+```
+
+Fixed rules, no model, nothing leaves your machine. It removes terminal colour codes, redrawn progress bars, repeated blocks of lines, retries that failed the same way, and repeated outputs and messages; the last copy stays with a count. Plain text, JSONL and JSON message lists work. Afterwards it checks that every identifier, goal, decision and next step it recognised is still there. If one is missing, you get the original text back, and `unchanged` in `--json` says why. Your file is never modified.
+
+Character counts are exact; tokens are an estimate (characters / 4). It does not remove secrets, and it does not change your agent's own context: pass the result to a new session. The same rules run in the browser at https://agentleisure.com/context-spa.
 
 ## Local guard
 

@@ -41,6 +41,8 @@ export const FINDINGS = {
   agent_secrets_readable: { severity: "medium", group: "agent", consequence: "Nothing stops your agent from reading .env files and SSH keys", fix: "Add deny rules for .env files and ~/.ssh in the agent settings.", docs: "https://docs.claude.com/en/docs/claude-code/iam", deny: ["Read(./.env*)", "Read(~/.ssh/**)"] },
   mcp_filesystem_wide: { severity: "high", group: "agent", consequence: "An MCP server gives your agent read and write access to your whole home folder or disk", fix: "Scope filesystem MCP servers to the project folder.", docs: "https://modelcontextprotocol.io/docs/concepts/roots", deny: [] },
   mcp_unknown_source: { severity: "medium", group: "agent", consequence: "Your agent runs an MCP server from an unreviewed source with your permissions", fix: "Pin MCP servers to known publishers and exact versions, or run them behind the AgentLeisure MCP gateway.", docs: "https://agentleisure.com/mcp-gateway", deny: [] },
+  // New types go to the end: signed report links hold the position in this list.
+  shared_approval_channel: { severity: "high", group: "agent", consequence: "Your agent could approve its own spending: it reaches a mailbox or chat next to payment or approval tools", fix: "Send approvals to a channel the agent has no access to, or remove the mail or chat server from the agent that can spend.", docs: "", deny: [] },
 };
 
 export const TYPES = Object.keys(FINDINGS);
@@ -74,7 +76,7 @@ export function settingsPatch(types) {
   for (const type of types) for (const rule of FINDINGS[type]?.deny ?? []) deny.add(rule);
   return {
     permissions: { deny: [...deny] },
-    hooks: { PreToolUse: [{ matcher: "Bash|Write|Edit|WebFetch", hooks: [{ type: "command", command: HOOK_COMMAND }] }] },
+    hooks: { PreToolUse: [{ matcher: "Bash|PowerShell|Read|Write|Edit|WebFetch|mcp__.*", hooks: [{ type: "command", command: HOOK_COMMAND }] }] },
   };
 }
 

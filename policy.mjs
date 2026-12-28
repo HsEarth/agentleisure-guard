@@ -3,7 +3,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, resolve, sep } from "node:path";
-import { scanText } from "./agent-guard.mjs";
+import { DEFAULT_SCRATCH_DIRS, DEFAULT_TEST_RUNNERS, boundaryRules, scanText, shellWriteBreach, spendAmount, staleAction, vaultRefusal } from "./agent-guard.mjs";
 
 export const POLICY_FILE = "agentleisure.policy.json";
 
@@ -18,8 +18,19 @@ export const POLICY_TEMPLATE = {
   remember_approval_minutes: 0,
 };
 
+/** A write boundary for a coding agent: source files change through the edit tools, the shell may write into scratch folders and run the
+ *  tests. For createGuard({ ...codingAgentWriteBoundary }), classifyCall, or as (part of) agentleisure.policy.json. */
+export const codingAgentWriteBoundary = Object.freeze({
+  writeBoundary: Object.freeze({ enabled: true, allowTestRunners: DEFAULT_TEST_RUNNERS, writableScratchDirs: DEFAULT_SCRATCH_DIRS }),
+});
+
 const LIST_FIELDS = ["deny_tools", "ask_tools", "allow_tools", "protected_paths", "allowed_hosts"];
-const KNOWN = new Set(["$comment", "observe", "loop_limit", "remember_approval_minutes", ...LIST_FIELDS]);
+// Opt-in boundary rules, in either spelling; agent-guard.mjs reads both.
+const LIMIT_FIELDS = ["per_call_cap_usd", "perCallCapUsd", "action_ttl_sec", "actionTtlSec"];
+const WRITE_FIELDS = ["write_boundary", "writeBoundary"];
+const WRITE_KEYS = { enabled: "boolean", allow_test_runners: "list", allowTestRunners: "list", writable_scratch_dirs: "list", writableScratchDirs: "list", source_paths: "list", sourcePaths: "list" };
+const KNOWN = new Set(["$comment", "observe", "loop_limit", "remember_approval_minutes", ...LIST_FIELDS, ...LIMIT_FIELDS, ...WRITE_FIELDS]);
+const isTextList = value => Array.isArray(value) && value.every(item => typeof item === "string" && item.trim());
 
 // Validate a parsed policy. Returns { policy, errors }; unknown fields are errors so typos do not silently weaken rules.
 export function validatePolicy(raw) {
@@ -33,6 +44,16 @@ export function validatePolicy(raw) {
   if (raw.observe !== undefined && typeof raw.observe !== "boolean") errors.push(`"observe" must be true or false`);
   for (const field of ["loop_limit", "remember_approval_minutes"])
     if (raw[field] !== undefined && (!Number.isInteger(raw[field]) || raw[field] < 0 || raw[field] > 1440)) errors.push(`"${field}" must be a whole number from 0 to 1440`);
+  for (const field of LIMIT_FIELDS) if (raw[field] !== undefined && !(Number.isFinite(raw[field]) && raw[field] >= 0)) errors.push(`"${field}" must be a number, 0 or more`);
+  for (const field of WRITE_FIELDS) {
+    const value = raw[field];
+    if (value === undefined || typeof value === "boolean") continue;
+    if (!value || typeof value !== "object" || Array.isArray(value)) { errors.push(`"${field}" must be true, false or an object`); continue; }
+    for (const [key, item] of Object.entries(value)) {
+      if (!Object.hasOwn(WRITE_KEYS, key)) errors.push(`unknown field "${field}.${key}"`);
+      else if (WRITE_KEYS[key] === "list" ? !isTextList(item) : typeof item !== "boolean") errors.push(`"${field}.${key}" must be ${WRITE_KEYS[key] === "list" ? "a list of non-empty strings" : "true or false"}`);
+    }
+  }
   return { policy: errors.length ? null : raw, errors };
 }
 
@@ -90,6 +111,9 @@ export function evaluatePolicy(policy, { tool, args, changesFiles = false, outbo
   if (!policy) return null;
   if (matchesAny(tool, policy.deny_tools)) return { decision: "deny", rule: "policy_deny_tool", reason: `The project policy forbids the tool "${tool}".` };
   if (policy.allow_tools?.length && !matchesAny(tool, policy.allow_tools)) return { decision: "deny", rule: "policy_not_allowed", reason: `The project policy only allows listed tools, and "${tool}" is not one of them.` };
+  const rules = boundaryRules(Object.fromEntries([...LIMIT_FIELDS, ...WRITE_FIELDS].filter(field => policy[field] !== undefined).map(field => [field, policy[field]])));
+  const refusals = [["spend_vault", rules.vault && vaultRefusal(spendAmount({ tool, args }), rules.vault)], ["action_ttl", rules.ttl && staleAction({ tool, args }, rules.ttl)], ["shell_write_boundary", shellWriteBreach({ tool, args }, rules.writes)]];
+  for (const [rule, reason] of refusals) if (reason) return { decision: "deny", rule, reason };
   if (changesFiles) {
     const root = protectedPathIn(args, policy.protected_paths, cwd);
     if (root) return { decision: "ask", rule: "protected_path", reason: `This call changes files under a protected path (${root}). A human must approve it.` };
@@ -116,6 +140,10 @@ export function describeRules(policy, { approver = false, observe = false } = {}
   if (policy?.ask_tools?.length) lines.push(`- Every call of these tools needs a human: ${policy.ask_tools.join(", ")}.`);
   if (policy?.protected_paths?.length) lines.push(`- Changing files under these paths needs a human: ${policy.protected_paths.join(", ")}.`);
   if (policy?.allowed_hosts?.length) lines.push(`- Data may only be sent to: ${policy.allowed_hosts.join(", ")}. Anything else needs a human.`);
+  const rules = boundaryRules(policy ?? {});
+  if (rules.vault) lines.push(`- One call may spend at most $${rules.vault.maxPerCall}. Do not split a payment to get under it.`);
+  if (rules.ttl) lines.push(`- An action created more than ${rules.ttl.maxAge / 1000} seconds ago is refused, and so is one past its expires_at.`);
+  if (rules.writes) lines.push(`- Change files with the edit tools, not through the shell (python -c, sed -i, heredocs, redirects). The shell may write into: ${rules.writes.scratch.join(", ") || "nothing"}.`);
   if (observe) lines.push("- Observe mode is on: nothing is blocked yet, but every call that would be blocked is recorded.");
   lines.push(approver ? "- If you are unsure about the user's intent, call agentleisure_ask_human with a yes/no question." : "- If you are unsure about the user's intent, ask the user in the conversation.");
   return lines.join("\n");

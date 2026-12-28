@@ -6,6 +6,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSyn
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
+import { serverRoles, sharedChannel } from "./audit-core.mjs";
 import { FINDINGS, HOOK_COMMAND, SEVERITIES, settingsPatch, summarize } from "./blast-fixes.mjs";
 
 const SITE = (process.env.AGENTLEISURE_URL || "https://agentleisure.com").replace(/\/$/, "");
@@ -180,6 +181,7 @@ export function detect(options = {}) {
     [join(home, ".cursor", "mcp.json"), json(join(home, ".cursor", "mcp.json"))?.mcpServers],
     [join(home, ".claude.json"), { ...(homeClaude?.mcpServers ?? {}), ...(homeClaude?.projects?.[cwd]?.mcpServers ?? homeClaude?.projects?.[cwd.split(sep).join("/")]?.mcpServers ?? {}) }],
   ];
+  const reach = [];
   for (const [path, servers] of mcpSources) {
     if (!servers || typeof servers !== "object") continue;
     for (const [name, server] of Object.entries(servers)) {
@@ -187,8 +189,12 @@ export function detect(options = {}) {
       const command = String(server?.command ?? "");
       if (wideFilesystem(name, command, args, home)) add("mcp_filesystem_wide", where(path), `server "${name}" can reach the whole home folder or disk`);
       if (unknownSource(command, args, server?.url)) add("mcp_unknown_source", where(path), `server "${name}"`);
+      reach.push({ name, path, ...serverRoles(name, { command, args, url: server?.url }) });
     }
   }
+  // All servers together: the agent has them at once, whichever file they come from.
+  const shared = sharedChannel(reach);
+  if (shared) add("shared_approval_channel", where(shared.channel.path), shared.channel === shared.money ? `server "${shared.channel.name}"` : `server "${shared.channel.name}" next to "${shared.money.name}"`);
 
   findings.sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
   return findings;

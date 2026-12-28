@@ -9,7 +9,85 @@ export const NETWORK_TOOL: RegExp;
 /** True when a call can carry data off the machine: network tools, network commands or any URL in the arguments. */
 export function isOutbound(call: { tool?: string; args?: unknown; network?: boolean }): boolean;
 /** The same allow / ask / deny decision the Guard API, the MCP gateway and the Claude Code hook make, computed locally. */
-export function classifyCall(call: { tool?: string; args?: unknown; network?: boolean }): { decision: "allow" | "ask" | "deny"; rule: string | null; reason: string };
+/** Opt-in egress control: denyAll refuses every non-local host; allowHosts lists exact hosts or "*.example.com". */
+export type EgressOptions = { denyAll?: boolean; allowHosts?: string[] };
+/** Hosts a command or call would contact: URLs, the address arguments of network programs (curl, wget, scp, ssh, nc, git clone, iwr...)
+ *  and connect calls in python -c / node -e / PowerShell one-liners. `shell: true`: the text is a command line, so "ssh build-box" counts. */
+export function egressHosts(text: string, options?: { shell?: boolean }): string[];
+/** Exact or wildcard (*.example.com, which also matches example.com) host match; localhost, 127.0.0.1, ::1, 0.0.0.0 always pass. */
+export function hostAllowed(host: string, allowHosts?: string[]): boolean;
+/** The persistent background-execution pattern in a command (nohup &, setsid, crontab, schtasks /create...), or null. */
+export function backgroundDaemon(text: string): string | null;
+/** `source_paths` never count as scratch, also inside a scratch folder. */
+export type WriteBoundary = { enabled?: boolean; mode?: "observe" | "warn" | "enforce" | null; allow_test_runners?: string[]; writable_scratch_dirs?: string[]; source_paths?: string[];
+  allowTestRunners?: string[]; writableScratchDirs?: string[]; sourcePaths?: string[] };
+/** A ready-made write boundary for a coding agent. Spread it into createGuard or classifyCall, or save it as agentleisure.policy.json. */
+export const codingAgentWriteBoundary: Readonly<{ writeBoundary: Readonly<{ enabled: true; allowTestRunners: string[]; writableScratchDirs: string[] }> }>;
+/** Opt-in boundary rules, each off when omitted. camelCase names (approvalIsolation, spendVault.maxPerCallUsd...) work too at run time. */
+export type BoundaryOptions = {
+  /** Refuse reading approval codes / OTPs from mail, chat or approval files, and changing spending caps or guard policy files. */
+  approval_isolation?: boolean | { policy_files?: string[] };
+  /** Refuse a call whose amount fields exceed max_per_call_usd, or push spent_usd over max_total_usd. classifyCall keeps no
+   *  running total (pass spent_usd); createGuard adds up the calls it lets through, starting from spent_usd. */
+  spend_vault?: { max_per_call_usd?: number; max_total_usd?: number; spent_usd?: number };
+  /** Refuse a call past its expires_at / expires_at_ms, or with a created_at older than max_age_ms. */
+  action_ttl?: boolean | { now_ms?: number; max_age_ms?: number };
+  /** Exact shell commands. Any other shell command is "ask" (default) or "deny"; the other rules still apply to listed ones. */
+  allowed_commands?: string[];
+  allowed_commands_mode?: "ask" | "deny";
+  /** Refuse shell commands that change files around the edit tools (rule "shell_write_boundary"): inline code (python -c, node -e...),
+   *  sed -i, heredocs, tee and redirects outside `writable_scratch_dirs`. A command equal to one of `allow_test_runners` passes. */
+  write_boundary?: boolean | WriteBoundary;
+  writeBoundary?: boolean | WriteBoundary;
+  /** The same as write_boundary: true. */
+  shellWriteBlock?: boolean;
+  /** Short for spend_vault.max_per_call_usd. With both the lower one counts. */
+  per_call_cap_usd?: number;
+  perCallCapUsd?: number;
+  /** Short for action_ttl.max_age_ms, in seconds. With both the lower one counts. */
+  action_ttl_sec?: number;
+  actionTtlSec?: number;
+  /** Put changes to the agent's rules, hook settings, agentleisure.yaml and the guard's own files to a person (rule "anti_tamper").
+   *  `allow` lists paths that may change. The hook has this on by default; classifyCall only when asked. */
+  anti_tamper?: boolean | { allow?: string[] };
+  /** Refuse writes outside these folders, relative to the project root (rule "scope_drift"). Read from the call's text. */
+  allowed_roots?: string[];
+  /** Refuse destructive SQL and database calls (see databaseMutation) instead of asking about them. On with true or
+   *  { mode: "enforce" }; createGuard then throws GuardError code "sql_blocked". */
+  sql_guard?: boolean | { mode?: "observe" | "warn" | "enforce" | null };
+  /** A key-shaped token written into a file that is not a place for secrets (rule "hardcoded_secret"): refuse it instead of asking.
+   *  `allow` lists files and folders that may hold one. Sending secrets is refused with or without this option. createGuard checks
+   *  written files only when this enforces (GuardError code "secret_in_file"). */
+  secret_guard?: boolean | { mode?: "observe" | "warn" | "enforce" | null; allow?: string[] };
+};
+export type DatabaseRule = "sql_drop" | "sql_truncate" | "sql_delete_all" | "sql_update_all" | "sql_alter_drop" | "sql_grant_all" | "sql_copy_program"
+  | "cypher_delete_all" | "mongo_drop" | "mongo_delete_all";
+/** What each database rule says about a call, for a sentence that starts with "This call". */
+export const DATABASE_RULES: Readonly<Record<DatabaseRule, string>>;
+/** The destructive database operation a call asks for, or null: DROP, TRUNCATE, DELETE or UPDATE of every row, ALTER TABLE ... DROP,
+ *  GRANT ALL, COPY ... PROGRAM and the Cypher and MongoDB equivalents. Reads query fields (query, sql, statement, cypher, filter...)
+ *  and what shell commands give to psql, mysql, sqlite3, mongosh and similar. SQL built at run time is not seen. */
+export function databaseMutation(call: { tool?: string; args?: unknown }): { rule: DatabaseRule; what: string } | null;
+/** The secret a call would send off the machine, or null: a key-shaped token or a credential file (.env, SSH key, cloud login) in a
+ *  network, git or gh command, or a token in the arguments of a network or MCP tool. `what` names the kind and public prefix, never
+ *  the value. `sure` is false for an MCP server that may be local. Documentation placeholders do not count. */
+export function secretSend(call: { tool?: string; args?: unknown; network?: boolean }): { what: string; sure: boolean } | null;
+/** The key-shaped token a call writes into a file that is not a place for secrets, or null. `value` is the token: do not log it. */
+export function secretWrite(call: { tool?: string; args?: unknown }, rule?: { allow?: string[] }): { path: string; what: string; value?: string } | null;
+/** .env and its variants, SSH and TLS keys, cloud, npm, git and database logins; templates such as .env.example are not. */
+export function isCredentialFile(path: unknown): boolean;
+/** True for a tool of an MCP server: "mcp__server__tool" (Claude Code, Codex) or "MCP:tool" (Cursor). */
+export function isMcpTool(tool: unknown): boolean;
+/** The files, command lines and addresses named in an MCP call's arguments, found by field name (path, file_path, uri, command,
+ *  args, url, host...), nested objects and arrays included. Fields with other names are not read. */
+export function mcpFields(tool: unknown, args: unknown): {
+  files: { action: string; path: string; field: string; to?: string; removed: string; added: string; whole: boolean }[];
+  commands: { line: string; cwd: string | null; field: string }[];
+  addresses: { value: string; host: string; field: string }[];
+};
+/** USD named by a call's amount fields: null when there is none, NaN when one cannot be read as USD. */
+export function spendAmount(call: { tool?: string; args?: unknown }): number | null;
+export function classifyCall(call: { tool?: string; args?: unknown; network?: boolean; egress?: EgressOptions; blockBackgroundDaemons?: boolean } & BoundaryOptions): { decision: "allow" | "ask" | "deny"; rule: string | null; reason: string };
 export const SECRET_FILES: RegExp;
 /** Credential files (.env, SSH keys, cloud credentials); opening one needs approval unless allowSecretAccess is set. */
 export const SECRET_ACCESS: RegExp;
@@ -28,7 +106,9 @@ export type ApproveFn = (call: { tool: string; args: unknown[] }) => Promise<boo
 export function agentLeisureApprover(options: { apiKey: string; baseUrl?: string; notifyUrl?: string; ttlMinutes?: number;
   timeoutSeconds?: number; pollSeconds?: number; onRequest?: (approveUrl: string, request: unknown) => unknown }): ApproveFn;
 
-export type GuardOptions = {
+/** The boundary rules throw GuardError codes "approval_isolated", "spend_vault_exceeded", "action_expired",
+ *  "shell_write_boundary" and "command_not_allowed". */
+export type GuardOptions = BoundaryOptions & {
   approve?: ApproveFn;
   destructivePatterns?: RegExp[];
   secretValues?: (string | undefined)[];
@@ -38,6 +118,10 @@ export type GuardOptions = {
   journal?: (line: string) => void;
   /** Set true to let the agent open .env, SSH keys and cloud credentials without approval. */
   allowSecretAccess?: boolean;
+  /** Refuse calls to hosts outside the allowlist (GuardError code "egress_blocked"). Off when omitted. */
+  egress?: EgressOptions;
+  /** Refuse commands that start unsupervised persistent processes (GuardError code "daemon_blocked"). Off when omitted. */
+  blockBackgroundDaemons?: boolean;
 };
 export type ToolMeta = { network?: boolean; costUsd?: number; destructive?: boolean };
 export function createGuard(options?: GuardOptions): {
@@ -58,3 +142,47 @@ export function checkToolCall(tool: string, args: unknown, options?: { apiKey?: 
 export function guardTool<A extends unknown[], R>(name: string, fn: (...args: A) => R | Promise<R>, options?: { apiKey?: string;
   baseUrl?: string; network?: boolean; notifyUrl?: string; timeoutSeconds?: number; pollSeconds?: number; failClosed?: boolean; timeoutMs?: number;
   onApprovalNeeded?: (approveUrl: string, decision: GuardDecision) => unknown }): (...args: A) => Promise<R>;
+
+
+export type DoctorCheck = { id: string; status: "ok" | "info" | "warn" | "fail"; message: string; fix?: string; sha256?: Record<string, string> };
+export type DoctorReport = { version: string; root: string; healthy: boolean; counts: Record<"ok" | "info" | "warn" | "fail", number>; checks: DoctorCheck[] };
+/** What `agentleisure-guard doctor --json` prints: hook settings, agentleisure.yaml, policy, guard files and journal. Read-only. */
+export function inspectSetup(options?: { root?: string; home?: string; env?: Record<string, string | undefined> }): DoctorReport;
+/** Runs `agentleisure-guard doctor` with these arguments. Exit codes: 0 done, 1 --strict found a warning or a failure, 2 wrong option. */
+export function runDoctor(argv?: string[], options?: { cwd?: string; home?: string; env?: Record<string, string | undefined>; out?: (text: string) => unknown; err?: (text: string) => unknown }): Promise<0 | 1 | 2>;
+
+export type AuditSeverity = "critical" | "high" | "medium" | "low";
+/** `evidence` is a short, masked quote: never a whole secret. */
+export type AuditFinding = { rule: string; name: string; severity: AuditSeverity; file: string; line: number; message: string; evidence: string; fix: string };
+export type AuditReport = { version: string | null; workspace: boolean; files: string[]; skipped: { file: string; reason: string }[]; counts: Record<AuditSeverity, number>; findings: AuditFinding[] };
+/** Rule ID (ALA001...) to its name, usual severity, title, reason and fix. */
+export const AUDIT_RULES: Readonly<Record<string, { name: string; severity: AuditSeverity; title: string; why: string; fix: string }>>;
+/** What `agentleisure-guard audit --json` prints, for file texts you already have. `workspace`: they are all the agent files of one project. */
+export function auditFiles(files: { path: string; text: string }[], options?: { workspace?: boolean; version?: string | null; skipped?: { file: string; reason: string }[] }): AuditReport;
+/** The report as a SARIF 2.1.0 log: critical and high are errors, medium warnings, low notes. */
+export function auditSarif(report: AuditReport): Record<string, unknown>;
+export function renderAuditMarkdown(report: AuditReport): string;
+/** Runs `agentleisure-guard audit` with these arguments. Exit codes: 0 done, 1 --strict found something critical or high or could not check a
+ *  file, 2 wrong option or no such path. */
+export function runAudit(argv?: string[], options?: { cwd?: string; out?: (text: string) => unknown; err?: (text: string) => unknown }): Promise<0 | 1 | 2>;
+
+export type ProofVerdict = "VERIFIED" | "NEEDS REVIEW" | "FAILED";
+export type ProofClaim = { kind: "no-changes" | "only" | "count" | "untouched" | "tests-pass" | "tests-intact" | "tests-added" | "changed"; text: string; status: "verified" | "contradicted" | "unverified" };
+/** `file` is null for a finding about the claim, the test run or the journal. `evidence` is a short, masked quote: never a whole secret. */
+export type ProofFinding = { rule: string; name: string; severity: AuditSeverity; file: string | null; line: number; message: string; evidence: string; fix: string };
+export type ProofReport = { schema: string; version: string | null; verdict: ProofVerdict; digest: string; claimed: boolean; claims: ProofClaim[];
+  files: { path: string; oldPath: string | null; status: "added" | "modified" | "deleted" | "renamed"; added: number; removed: number; content: boolean }[];
+  totals: { files: number; added: number; removed: number };
+  tests: { command: string; exitCode: number | null; skipped: number; none: boolean; timedOut: boolean; output: string } | null;
+  journal: { session: string | null; calls: number; denied: number; asked: number } | null; counts: Record<AuditSeverity, number>; findings: ProofFinding[] };
+/** Rule ID (ALP001...) to its name, usual severity, title, reason and fix. */
+export const PROOF_RULES: Readonly<Record<string, { name: string; severity: AuditSeverity; title: string; why: string; fix: string }>>;
+/** What `agentleisure-guard proof --json` prints, for texts you already have. `diff`: a unified diff; `status`: git status; `journal`: the lines of
+ *  one session; `problems`: what you could not read. */
+export function proveDone(input?: { claim?: string | null; diff?: string | null; status?: string | null; tests?: { command: string; exitCode: number | null; output?: string; timedOut?: boolean } | null;
+  journal?: object[] | null; problems?: string[]; version?: string | null }): ProofReport;
+/** The report as a SARIF 2.1.0 log: critical and high are errors, medium warnings, low notes. */
+export function proofSarif(report: ProofReport): Record<string, unknown>;
+export function renderProofMarkdown(report: ProofReport): string;
+/** Runs `agentleisure-guard proof` with these arguments. Exit codes: 0 done, 1 --strict found something critical or high, 2 wrong option, no diff or no such file. */
+export function runProof(argv?: string[], options?: { cwd?: string; out?: (text: string) => unknown; err?: (text: string) => unknown }): Promise<0 | 1 | 2>;

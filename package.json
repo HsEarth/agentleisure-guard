@@ -1,12 +1,12 @@
 {
   "name": "agentleisure-guard",
-  "version": "0.7.3",
+  "version": "0.8.3",
   "description": "Hard limits for AI agent tools: human approval for destructive actions, secret blocking, loop breaker, budget cap and a tamper-evident journal. Zero dependencies, zero install scripts.",
   "type": "module",
   "main": "./index.mjs",
   "types": "./index.d.ts",
   "bin": {
-    "agentleisure-guard": "./cli.mjs"
+    "agentleisure-guard": "cli.mjs"
   },
   "exports": {
     ".": {
@@ -19,6 +19,14 @@
     },
     "./policy": {
       "default": "./policy.mjs"
+    },
+    "./lockdown": {
+      "types": "./replay-lockdown.d.ts",
+      "default": "./replay-lockdown.mjs"
+    },
+    "./report": {
+      "types": "./report.d.ts",
+      "default": "./report.mjs"
     }
   },
   "files": [
@@ -33,14 +41,31 @@
     "replay.mjs",
     "replay-incidents.mjs",
     "replay-v2.mjs",
+    "claims.mjs",
+    "replay-v3.mjs",
+    "replay-v4.mjs",
+    "replay-awareness.mjs",
+    "replay-lockdown.mjs",
+    "replay-lockdown.d.ts",
+    "gateway/",
     "blast.mjs",
     "blast-fixes.mjs",
     "hook.mjs",
+    "integrity.mjs",
+    "report.mjs",
+    "report.d.ts",
+    "report-core.mjs",
+    "defrag.mjs",
+    "doctor.mjs",
+    "audit.mjs",
+    "audit-core.mjs",
+    "proof.mjs",
+    "proof-core.mjs",
     "README.md",
     "LICENSE"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "keywords": [
     "ai",

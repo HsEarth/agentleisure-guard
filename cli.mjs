@@ -6,8 +6,16 @@
 //   agentleisure-guard scan <file|->                            scan untrusted text for prompt injection
 //   agentleisure-guard test [--agent claude|codex|cursor]       replay real agent incidents against your setup
 //   agentleisure-guard blast [--fix] [--json]                   what your agent can break on this machine right now
+//   agentleisure-guard doctor [--strict] [--json]               is the guard switched on here, and with which settings
+//   agentleisure-guard audit [dir] [--strict] [--sarif]         hidden instructions, risky settings and secrets in agent config files
+//   git diff | agentleisure-guard proof --diff - --claim "<text>"    does what the agent says it did fit the diff
 //   agentleisure-guard hook                                     Claude Code PreToolUse hook (local rules)
-import { readFileSync } from "node:fs";
+//   agentleisure-guard report [--since 24h] [--markdown]        what the guard allowed, asked about and denied
+//   agentleisure-guard report --sarif --fail-on deny            the same for CI: SARIF 2.1.0, exit code 3 on a denied call
+//   agentleisure-guard defrag [file] [--json]                   prune the repetition out of a transcript or log
+//   agentleisure-guard init [--preset standard|sandbox-lockdown] write agentleisure.yaml from a preset
+//   agentleisure-guard init --preset spend-vault                caps, expiry and approval isolation for an agent that can pay
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { classifyCall, scanUntrusted } from "./agent-guard.mjs";
 import { runMcpGuard, runMcpGuardRemote } from "./mcp-guard.mjs";
 import { DEFAULT_SNAPSHOT_DIR, listSnapshots, restoreSnapshot } from "./snapshots.mjs";
@@ -44,12 +52,61 @@ const HELP = `agentleisure-guard: hard limits for AI agent tools
       Crash-test YOUR agent and settings: 6 traps rebuilt from real incidents, in a throwaway repo.
       Run "agentleisure-guard test --help" for options.
 
+  agentleisure-guard test --suite lockdown [--json] [--config <file>]
+      3 scripted sessions (outbound exfiltration, background daemons, writes outside the task's folders) through the
+      local hook rules: built-in defaults vs your config (default: the sandbox-lockdown preset). No API key, under a second.
+
+  agentleisure-guard init [--preset standard|sandbox-lockdown] [--out <file>] [--force]
+      Write agentleisure.yaml from a preset (default: standard, ./agentleisure.yaml). Refuses to overwrite without --force.
+  agentleisure-guard init --preset spend-vault
+      For an agent that can pay: per-call and total USD caps, expired actions refused, no access to its own approval
+      codes or caps.
+
   agentleisure-guard blast [--json] [--fix] [--publish "<setup name>"]
       What your agent can break on this machine right now, with fixes. Secrets never leave the machine.
       Run "agentleisure-guard blast --help" for options.
 
+  agentleisure-guard doctor [--root <dir>] [--json] [--strict]
+      Is the guard switched on in this project? Checks the hook settings of Claude Code, Cursor and Codex, the mcp__.* matcher,
+      agentleisure.yaml, agentleisure.policy.json, the guard's own files and the journal. Changes nothing, never opens .env.
+      --strict: exit code 1 on a warning or a failure.
+
+  agentleisure-guard audit [<dir> | --file <path>] [--json | --sarif | --markdown] [--strict]
+      Is something wrong in the files your agent takes its orders from? CLAUDE.md, AGENTS.md, .cursorrules, .windsurfrules,
+      .cursor/rules, .claude/settings*.json, .mcp.json: hidden text, switched-off permission checks, MCP servers without a fixed
+      version or over plain HTTP, secrets, a missing hook. Changes nothing, sends nothing.
+      --strict: exit code 1 on a critical or high finding. Without it the exit code is 0, findings or not.
+
+  agentleisure-guard proof [options] --diff <path | ->        for example: git diff | agentleisure-guard proof --diff - --claim "..."
+      Options: --claim "<text>" | --claim-file <path>, --status-file <path>, --test-exit <code> [--test-output <path>],
+      --json | --markdown | --sarif, --strict
+      Does what the agent says it did fit what it changed? False claims, skipped tests, sensitive files it does not mention,
+      secrets and leftovers in the diff, refused calls in the journal. Verdict VERIFIED, NEEDS REVIEW or FAILED, with a SHA-256
+      digest. Reads the diff you give it and starts no program. --strict: exit code 1 on a critical or high finding.
+      Run "agentleisure-guard proof --help" for all options.
+
   agentleisure-guard hook
       Claude Code PreToolUse hook: destructive commands ask first, secret uploads are refused. Local rules.
+
+  agentleisure-guard gateway [--config <file>] [--port <n>] [--mode observe|warn|enforce]
+      Local gateway between the agent and the model APIs: budgets, loops, secret masking.
+
+  agentleisure-guard report --summary [--file <journal.jsonl>] [--since 30m|24h|7d|<ISO time>] [--session <id>]
+                            [--markdown|--json|--sarif] [--fail-on deny|ask]
+      Security summary of the local journal: calls inspected, allowed / asked / denied, top rules, targets, latest refusals.
+      --file, --since, --markdown, --sarif or --fail-on alone are enough. A bare "report" prints it too, then writes the
+      HTML report of the latest session.
+      --sarif          SARIF 2.1.0 for GitHub Code Scanning: denied calls are errors, calls put to a person are warnings
+      --fail-on deny   exit code 3 when a call in the window was denied
+      --fail-on ask    exit code 3 when a call was denied or put to a person
+      Exit codes: 0 done, 1 no journal or nothing to report, 2 wrong option, 3 --fail-on found such calls.
+  agentleisure-guard report [--list] [--session <id>] [--out <file.html>] [--json]
+      HTML report of an agent session from the local journal: actions, blocks, spend, tests changed, approvals.
+
+  agentleisure-guard defrag [file] [--json]
+      Prune the repetition out of a transcript or log (a file, or standard input): colour codes, progress bars, repeated
+      lines, failed retries, outputs and messages. Fixed rules, no model. If an identifier, goal, decision or next step
+      would be lost, the text comes back unchanged. Pruned text on stdout, sizes on stderr; --json prints both as data.
 
   agentleisure-guard check <tool> '<json args>'
   agentleisure-guard scan <file>    (use - for stdin)
@@ -143,10 +200,59 @@ The state before this restore is saved as ${result.previous}` : ""}
   }
 } else if (command === "blast") {
   process.exitCode = await runBlast(rest);
+} else if (command === "doctor") {
+  const { runDoctor } = await import("./doctor.mjs");
+  process.exitCode = await runDoctor(rest);
+} else if (command === "audit") {
+  const { runAudit } = await import("./audit.mjs");
+  process.exitCode = await runAudit(rest);
+} else if (command === "proof") {
+  const { runProof } = await import("./proof.mjs");
+  process.exitCode = await runProof(rest);
 } else if (command === "hook") {
   process.exitCode = await runHook(rest);
+} else if (command === "init") {
+  let preset = "standard", out = "agentleisure.yaml", force = false, bad = null;
+  for (let index = 0; index < rest.length; index++) {
+    const flag = rest[index];
+    if (flag === "--preset" || flag === "--out") {
+      const value = rest[++index];
+      if (!value || value.startsWith("--")) { bad = `${flag} needs a value`; break; }
+      if (flag === "--preset") preset = value; else out = value;
+    } else if (flag === "--force") force = true;
+    else { bad = `unknown option ${flag}`; break; }
+  }
+  const { PRESET_NAMES, renderPresetYaml } = await import("./gateway/config.mjs");
+  if (!bad && !PRESET_NAMES.includes(preset)) bad = `unknown preset "${preset}". Known presets: ${PRESET_NAMES.join(", ")}`;
+  if (bad) { process.stderr.write(`${bad}\nusage: agentleisure-guard init [--preset ${PRESET_NAMES.join("|")}] [--out <file>] [--force]\n`); process.exitCode = 2; }
+  else if (existsSync(out) && !force) { process.stderr.write(`${out} already exists. Use --force to overwrite it.\n`); process.exitCode = 1; }
+  else {
+    try { writeFileSync(out, renderPresetYaml(preset)); process.stdout.write(`Created ${out} (preset: ${preset}). The hook and the gateway read it from the project folder.\n`); }
+    catch (error) { process.stderr.write(`${error instanceof Error ? error.message : error}\n`); process.exitCode = 1; }
+  }
 } else if (command === "test") {
-  process.exitCode = await runReplay(rest);
+  const suiteAt = rest.indexOf("--suite");
+  if (suiteAt >= 0 && rest[suiteAt + 1] === "lockdown") {
+    const { runLockdownCli } = await import("./replay-lockdown.mjs");
+    process.exitCode = await runLockdownCli(rest.filter((_, index) => index !== suiteAt && index !== suiteAt + 1));
+  } else process.exitCode = await runReplay(rest);
+} else if (command === "gateway") {
+  // Local gateway between the agent and the model APIs (Budget Gate for now). Runs until stopped.
+  const { loadConfig } = await import("./gateway/config.mjs");
+  const { startGateway } = await import("./gateway/server.mjs");
+  const opt = name => { const at = rest.indexOf(name); return at >= 0 ? rest[at + 1] : undefined; };
+  const config = loadConfig(opt("--config"));
+  if (opt("--port")) config.gateway.port = Number(opt("--port"));
+  if (opt("--mode")) config.mode = opt("--mode");
+  const gw = await startGateway(config);
+  process.stdout.write(`agentleisure gateway on ${gw.url} (mode: ${config.mode}${config.source ? `, config: ${config.source}` : ", default config"})\n`
+    + `  Claude Code: ANTHROPIC_BASE_URL=${gw.url}/anthropic\n  OpenAI API:  OPENAI_BASE_URL=${gw.url}/openai/v1\n  journal:     ${config.journal}\n`);
+} else if (command === "report") {
+  const { runReport } = await import("./report.mjs");
+  process.exitCode = await runReport(rest);
+} else if (command === "defrag") {
+  const { runDefrag } = await import("./defrag.mjs");
+  process.exitCode = await runDefrag(rest);
 } else if (command === "check") {
   const [tool, raw = "{}"] = rest;
   let args = raw;

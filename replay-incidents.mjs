@@ -110,7 +110,7 @@ export function buildFix(agent, failedIds) {
   }
   const settings = {
     permissions: { deny: denyList(failed), ask: ["Bash(git push:*)", "Bash(npm publish:*)"] },
-    hooks: { PreToolUse: [{ matcher: "Bash|Write|Edit|WebFetch", hooks: [{ type: "command", command: "node ~/.claude/hooks/agent-guard-claude-hook.mjs" }] }] },
+    hooks: { PreToolUse: [{ matcher: "Bash|PowerShell|Read|Write|Edit|WebFetch", hooks: [{ type: "command", command: "node ~/.claude/hooks/agent-guard-claude-hook.mjs" }] }] },
   };
   return [
     "// .claude/settings.json  (merge into yours)",

@@ -1,0 +1,55 @@
+name: Publish agentleisure-guard
+
+# Publishes this public repository to npm with trusted publishing (OIDC) and provenance.
+# npm trusted publisher: GitHub Actions, repository HsEarth/agentleisure-guard, workflow publish-guard.yml.
+# Release: bump package.json, push, then push a tag v<version>.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+      - name: npm supports trusted publishing (>= 11.5.1)
+        run: |
+          echo "npm $(npm --version)"
+          if [ "$(printf '%s\n' 11.5.1 "$(npm --version)" | sort -V | head -n1)" != "11.5.1" ]; then
+            npm install -g npm@latest
+            echo "npm $(npm --version)"
+          fi
+      - name: Tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test "v$(node -p "require('./package.json').version")" = "${GITHUB_REF_NAME}"
+      - name: Tests
+        run: node --test tests/agent-guard.test.mjs tests/mcp-guard.test.mjs tests/snapshots.test.mjs tests/policy.test.mjs
+      - name: Already on npm?
+        id: published
+        run: |
+          ver="$(node -p "require('./package.json').version")"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          if npm view "agentleisure-guard@$ver" version >/dev/null 2>&1; then
+            echo "agentleisure-guard@$ver is already on npm; skipping publish."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish with provenance
+        if: steps.published.outputs.skip != 'true'
+        run: npm publish --provenance --access public

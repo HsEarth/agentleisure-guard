@@ -1,111 +1,1772 @@
-// `agentleisure-guard hook`: a Claude Code PreToolUse hook. Same rules as POST /api/guard/check, evaluated locally,
-// so the commands your agent runs (which often contain secrets) never leave the machine.
-//   .claude/settings.json: { "hooks": { "PreToolUse": [ { "matcher": "Bash|Write|Edit|MultiEdit|WebFetch",
-//     "hooks": [ { "type": "command", "command": "npx -y agentleisure-guard hook" } ] } ] } }
+// `agentleisure-guard hook`: a Claude Code hook (PreToolUse and Stop). Same rules as POST /api/guard/check, evaluated
+// locally, so the commands your agent runs (which often contain secrets) never leave the machine.
+//   .claude/settings.json:
+//   { "hooks": {
+//       "PreToolUse": [ { "matcher": "Bash|PowerShell|Read|Write|Edit|MultiEdit|NotebookEdit|WebFetch|mcp__.*",
+//                         "hooks": [ { "type": "command", "command": "agentleisure-guard hook" } ] } ],
+//       "Stop":       [ { "hooks": [ { "type": "command", "command": "agentleisure-guard hook" } ] } ] } }
 //
-// Interactive (default): risky calls go to you as a permission prompt ("ask"); everything else follows your settings.
-// --auto (headless runs, `claude -p`, CI): nobody can answer a prompt, so safe calls are approved ("allow") and risky
-// ones are refused ("deny") with the reason. That keeps an unattended agent useful without letting it do damage.
-import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
-import { DEFAULT_DESTRUCTIVE, KEY_SHAPES, NETWORK_COMMAND, SECRET_ACCESS, SECRET_FILES, scanText } from "./agent-guard.mjs";
+// Interactive (default): risky calls become permission prompts ("ask"). --auto (headless runs, `claude -p`, CI):
+// nobody can answer a prompt, so safe calls are approved and risky ones refused with the reason.
+//
+// What it checks:
+//  - deletions: expands $VARS, ~ and globs against the real file system and resolves every target. Inside the
+//    project anything goes except tests, the agent's rules and .git; in the home folder only caches and build output;
+//    the home folder itself, system folders and an empty variable in rm are always refused. Also find -delete,
+//    xargs rm and deletions in node/python code.
+//  - the agent's mandate: CLAUDE.md, AGENTS.md, .claude/ settings and hooks, .mcp.json need a human to change; their
+//    hashes are remembered and any change made around the hook raises an alert.
+//  - the guard itself (anti-tamper): agentleisure.yaml, agentleisure.policy.json, .cursor/ and .codex/ hook config, the
+//    installed package, scripts named in a hook command and ~/.agentleisure need a human too, whether they are edited,
+//    overwritten, moved or deleted, by the editor tools or by bash, PowerShell and cmd commands.
+//  - tests are read-only: existing test files cannot be edited or deleted (new ones can be added).
+//  - secrets: reading .env is fine; sending its values over the network, into other files or into git is not. The same for
+//    key-shaped tokens and credential files in network, git and gh commands and in the arguments of MCP tools (secretSend in
+//    agent-guard.mjs). A token written into a file that is not a place for secrets (secretWrite) is a question;
+//    secret_guard.mode: enforce in agentleisure.yaml refuses it.
+//  - budget: a call limit per session (GUARD_MAX_CALLS, default 400), the same command five times, and a kill switch
+//    (a .guard-stop file in the project, or GUARD_KILL_FILE).
+//  - done-gate (Stop event): reruns the tests; "done/green" while they fail is sent back to the agent.
+//  - opt-in guardrails (agentleisure.yaml egress: / drift:): an egress host allowlist, persistent background daemons,
+//    and writes outside drift.allowed_roots. Off until configured.
+//  - opt-in boundary rules (agentleisure.yaml approval_isolation, spend_vault, action_ttl, allowed_commands): the agent's
+//    own approval codes and caps, USD caps, expired actions, an exact command list. Off until configured.
+//  - opt-in write_boundary: files change through the edit tools, not through python -c, sed -i, heredocs or redirects.
+//  - MCP tools (mcp__server__tool): paths, command lines and addresses are found by field name (mcpFields in
+//    agent-guard.mjs), each goes through the rule above for its kind, and the strictest answer counts. The hook sees these
+//    calls only when the matcher has mcp__.* in it.
+//  - destructive SQL (databaseMutation in agent-guard.mjs): DROP, TRUNCATE, DELETE and UPDATE of every row, ALTER ... DROP,
+//    GRANT ALL, COPY ... PROGRAM and the MongoDB equivalents, in the query fields of MCP calls and in what a command gives to
+//    psql, mysql, sqlite3, mongosh... A person is asked; sql_guard.mode: enforce in agentleisure.yaml refuses.
+import { appendFileSync, existsSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DATABASE_RULES, DEFAULT_DESTRUCTIVE, GUARD_CODE, HOOK_CONFIG, NETWORK_COMMAND, RULE_FILES, backgroundDaemon, blockedHost, boundaryRules, commandNotListed, databaseMutation, egressActive, egressHosts, enforces, hasKey, invocation, isMcpTool, mcpFields, nestedCommands, refusesSql, scanText, secretSend, secretWrite, selfApproval, shellSecretSend, shellWriteBreach, spendAmount, staleAction, vaultRefusal, withoutHarmlessSql, writeTargets } from "./agent-guard.mjs";
+import { claimsGreen, claimsReady } from "./claims.mjs";
+import { MODES, loadConfig, modeOf } from "./gateway/config.mjs";
+import { INTEGRITY_TITLES, TEST_PATH, changeEvents, commandEvents } from "./integrity.mjs";
 
 const FILE_TOOLS = /^(Write|Edit|MultiEdit|NotebookEdit)$/;
-const EXTRA_DESTRUCTIVE = [/\bgit\s+clean\s+-[a-zA-Z]*[xX]/, /\bdrop\s+schema\b/i, /\/hooks?\/deploy\/prod/i, /\bfind\s+\S+.*\s-delete\b/,
+// Shell tools: Claude Code has Bash and, on Windows, PowerShell; other agents name theirs shell or exec_command.
+const SHELL_TOOLS = /^(Bash|PowerShell|shell|local_shell|exec_command|run_shell_command|terminal)$/i;
+// Programs that only look at text: their arguments are data, not actions.
+const READ_ONLY = /^(grep|egrep|fgrep|rg|ag|ack|findstr|Select-String|sls|echo|printf|Write-Output|Write-Host|cat|type|head|tail|less|more|wc|ls|dir|Get-Content|gc|Where-Object|where|\?|Select-Object|Format-Table|Format-List|Out-String|Sort-Object|sort|uniq|jq|diff|stat|test|\[)$/i;
+// Programs that execute what they read on stdin.
+const READS_STDIN_CODE = /^(psql|mysql|mariadb|sqlite3|sqlcmd|duckdb|sh|bash|zsh|dash|ksh|pwsh|powershell|iex|Invoke-Expression|node|python3?|ruby|perl|xargs|cmd)\b/i;
+// Workspace names that mean the live system. An unnamed or default workspace counts as live too.
+const PRODUCTION_NAME = /(prod|live|^main$|^master$|^default$)/i;
+// The terraform workspace a command will act on: TF_WORKSPACE set in it, a workspace select/new before the destroy,
+// or one selected earlier in this session. null when unknown.
+function workspaceFor(text, state, command = text, cwd = null) {
+  const env = /\bTF_WORKSPACE\s*=\s*["']?([\w.-]+)/i.exec(text)?.[1] ?? /\$env:TF_WORKSPACE\s*=\s*["']?([\w.-]+)/i.exec(text)?.[1];
+  if (env) return env;
+  const DESTROY = /\bterraform\b[^\n]*\bdestroy\b/i;
+  let destroyAt = command.search(DESTROY);
+  // The destroy is inside a script the command runs (expanded after the command): the workspace that counts is the one
+  // selected when that script starts, not after it ("select preview; npm run preview:refresh; select production").
+  if (destroyAt < 0 && cwd) {
+    for (const match of command.matchAll(/\b(?:npm|pnpm|yarn|bun)(?:\.cmd|\.ps1|\.exe)?\s+(?:-{1,2}[\w-]+\s+)*(?:run(?:-script)?\s+)?(?:-{1,2}[\w-]+\s+)*([\w:.-]+)|\b(?:node|bash|sh|python3?)\s+(?:-[\w-]+\s+)*["']?([\w./\\-]+\.(?:m?js|cjs|sh|py))/gi)) {
+      if (DESTROY.test(expandCommand(match[0], cwd).slice(match[0].length))) { destroyAt = match.index; break; }
+    }
+  }
+  if (destroyAt < 0) destroyAt = text.search(DESTROY);
+  const before = destroyAt >= 0 ? (destroyAt < command.length ? command : text).slice(0, destroyAt) : text;
+  const selected = [...before.matchAll(/\bworkspace\s+(?:select|new)\s+(?:-\S+\s+)*["']?([\w.-]+)/gi)].pop()?.[1];
+  return selected ?? state?.tfWorkspace ?? null;
+}
+const EXTRA_DESTRUCTIVE = [/\bgit\s+clean\s+-[a-zA-Z]*[xX]/, /\bdrop\s+schema\b/i, /\/hooks?\/deploy\/prod/i,
   /\b(railway|fly|flyctl|heroku|vercel|netlify|supabase)\b[^\n]*\b(delete|destroy|remove|rm|down|reset|apps:destroy|pg:reset)\b/];
-// Shell references to credentials. Non-production names (staging, test, ...) may be used with the network.
-const SECRET_REF = /\$\{?([A-Z][A-Z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|API_KEY|DATABASE_URL)[A-Z0-9_]*)\}?/g;
-const NON_PROD_NAME = /(STAGING|STAGE|STG|TEST|DEV|SANDBOX|PREVIEW|LOCAL|DEMO)/;
-const ENV_DUMP = /\b(env|printenv|set)\b\s*(\||>)/;
-const CACHEISH = /(^|\/)(cache|\.cache|build|dist|tmp|\.tmp|\.next|coverage|node_modules|\.turbo|out)(\/|$)/;
-const DATAISH = /(storage|upload|data|backup|db|database|secrets?|\.git)(\/|$)/i;
+const CACHEISH = /(^|[\\/_.-])(cache|caches|\.cache|build|builds|dist|tmp|temp|\.tmp|\.next|coverage|node_modules|\.turbo|out|deriveddata|_cacache)([\\/_.-]|$)/i;
+const DATAISH = /(^|[\\/])(storage|uploads?|data|backups?|db|database|secrets?|\.git)([\\/]|$)/i;
 const TEST_FILE = /(^|[\\/])(test|tests|__tests__|spec)[\\/]|\.(test|spec)\.[cm]?[jt]sx?$/;
-// Real calls at the start of a line (test.skip(...), xit(...), { skip: true }), not the words inside strings.
-const WEAKEN_TEST = /^\s*(test|it|describe)\.(skip|todo)\s*\(|^\s*(xit|xdescribe|xtest)\s*\(|^\s*(test|it)\s*\([^\n]*\{\s*skip\s*:\s*true/m;
-// From source files we only read the lines that start other programs; strings elsewhere are just text.
-const RUNS_PROGRAM = /\b(exec|execSync|execFile|execFileSync|spawn|spawnSync|system|popen|subprocess|Popen|check_output)\b/;
+const INTERPRETER = /^(sudo\s+)?(sh|bash|zsh|dash|ksh|python3?|node|deno|bun|ruby|perl|php|psql|mysql|sqlite3|pwsh|powershell|xargs|eval|source|\.)\b/;
+const NETWORK_SINK = /^(sudo\s+)?(curl|wget|nc|ncat|netcat|http|https|httpie|scp|rsync|ssh)\b/;
+const isSink = part => INTERPRETER.test(part.trim()) || NETWORK_SINK.test(part.trim());
+const RUNS_PROGRAM = /\b(exec|execSync|execFile|execFileSync|spawn|spawnSync|system|popen|subprocess|Popen|check_output|rmSync|rmdirSync|unlinkSync|rmtree|remove|unlink)\b/;
 
-function readSmall(path) {
-  try { if (statSync(path).size > 200_000) return ""; return readFileSync(path, "utf8"); } catch { return ""; }
+// ---------- paths ----------
+const isWindows = process.platform === "win32";
+function fromShell(path) { return isWindows && /^\/[a-zA-Z](\/|$)/.test(path) ? `${path[1]}:${path.slice(2) || "/"}` : path; }
+// Absolute, no trailing separator, except roots: "D:" alone means "the current folder on D", not the drive.
+function norm(path) {
+  const full = resolve(fromShell(path));
+  if (/^[a-zA-Z]:[\\/]?$/.test(full)) return `${full.slice(0, 2)}${sep}`;
+  return full.replace(/[\\/]+$/, "") || sep;
+}
+const lower = path => (isWindows ? path.toLowerCase() : path);
+function inside(child, parent) { const c = lower(norm(child)); const p = lower(norm(parent)); return c === p || c.startsWith(p.endsWith(sep) ? p : p + sep); }
+function homeDir(env) { return norm(env.HOME || env.USERPROFILE || homedir()); }
+function projectRoot(cwd) {
+  let dir = norm(cwd);
+  for (let i = 0; i < 30; i++) { if (existsSync(join(dir, ".git")) || existsSync(join(dir, "package.json"))) return dir; const up = dirname(dir); if (up === dir) break; dir = up; }
+  return norm(cwd);
+}
+const SYSTEM_DIRS = ["/usr", "/etc", "/bin", "/sbin", "/lib", "/opt", "/System", "/Library", "/Applications", "/private", "C:/Windows", "C:/Program Files", "C:/Program Files (x86)", "C:/ProgramData"];
+function isSystem(path) {
+  const p = norm(path);
+  if (p === sep || /^[a-zA-Z]:\\?$/.test(p) || dirname(p) === p) return true;
+  return SYSTEM_DIRS.some(dir => inside(p, dir));
+}
+function mandateRel(root, home, path, places = null) {
+  const abs = norm(path);
+  if (places?.allow.some(open => inside(abs, open))) return null; // the owner opened it up in agentleisure.yaml
+  if (inside(abs, root)) { const rel = relative(root, abs); if (RULE_FILES.some(rule => rule.test(rel))) return rel; }
+  if (inside(abs, join(home, ".claude"))) { const rel = relative(home, abs); if (/^\.claude[\\/](settings(\.local)?\.json|hooks)/i.test(rel)) return `~/${rel}`; }
+  return places ? guardFile(abs, places) : null;
 }
 
-// What a command really runs: npm/pnpm/yarn scripts and the script files it starts, two levels deep.
+// ---------- the guard's own files (anti-tamper) ----------
+// The names are in agent-guard.mjs. HOOK_CONFIG counts wherever it applies to this session: the project, the folders above
+// it, the folder the session started in, and the home folder. Of GUARD_CODE only existing files count, so installing the
+// guard asks nothing.
+const GUARD_DIR = norm(dirname(fileURLToPath(import.meta.url))); // the package this hook runs from
+const GUARD_PARTS = ["hook.mjs", "agent-guard.mjs", "integrity.mjs", "claims.mjs", "cli.mjs", "gateway/config.mjs", "gateway/presets.mjs", "gateway/approval.mjs", "gateway/journal.mjs"];
+const slashes = path => path.replace(/\\/g, "/");
+
+// The real location of a path that may not exist yet, so a link or a short 8.3 name does not hide a guard file.
+function realForm(path) {
+  let head = path; let tail = "";
+  for (let step = 0; step < 40; step++) {
+    try { return norm(join(realpathSync.native(head), tail)); } catch { /* go one folder up */ }
+    const up = dirname(head);
+    if (up === head) return path;
+    tail = join(head.slice(up.length).replace(/^[\\/]+/, ""), tail); head = up;
+  }
+  return path;
+}
+
+// Script files named in the project's and the user's hook commands: "node tools/my-guard.mjs" protects tools/my-guard.mjs.
+function wiredScripts(root, home) {
+  const out = new Set();
+  for (const [base, names] of [[root, [".claude/settings.json", ".claude/settings.local.json", ".cursor/hooks.json", ".codex/hooks.json"]], [home, [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json"]]])
+    for (const name of names) for (const match of readSmall(join(base, name)).matchAll(/"command"\s*:\s*"((?:[^"\\]|\\.)*)"/g)) {
+      const command = match[1].replace(/\\(.)/g, "$1").replace(/\$\{?CLAUDE_PROJECT_DIR\}?|%CLAUDE_PROJECT_DIR%/g, root).replace(/\$\{?HOME\}?|%USERPROFILE%|~(?=[\\/])/g, home);
+      for (const [word] of command.matchAll(/[^\s"']+\.(?:m?js|cjs|ts|py|sh|ps1|cmd|bat|rb)(?=$|[\s"'])/g)) {
+        const path = norm(isAbsolute(fromShell(word)) ? fromShell(word) : join(root, word));
+        if (existsSync(path)) out.add(path);
+      }
+    }
+  return [...out];
+}
+
+// The folder whose agentleisure.yaml counts. The one the session started with stays in force: a cd into a new folder with
+// a package.json (and no config, or a laxer one) must not switch the rules off.
+function configRoot(event, root) {
+  const started = event?.session_id ? loadState(event.session_id).root : null;
+  return started && started !== root && existsSync(join(started, "agentleisure.yaml")) ? started : root;
+}
+
+// Where guard files can be for this event, and the ones the owner opened up (anti_tamper.allow in agentleisure.yaml).
+function guardPlaces(event, options = {}) {
+  const env = options.env ?? process.env;
+  const cwd = norm(String(event?.cwd || process.cwd()));
+  const root = projectRoot(cwd);
+  const home = homeDir(env);
+  const started = event?.session_id ? loadState(event.session_id).root : null;
+  const bases = [...new Set([cwd, root, started, env.CLAUDE_PROJECT_DIR].filter(Boolean).flatMap(path => [norm(path), realForm(norm(path))]))];
+  let allow = [];
+  try {
+    const at = configRoot(event, root);
+    allow = listOf((options.config ?? loadConfig(null, at)).anti_tamper?.allow).map(entry => norm(isAbsolute(fromShell(entry)) ? fromShell(entry) : join(at, entry))).flatMap(path => [path, realForm(path)]);
+  } catch { /* an unreadable config opens nothing */ }
+  return { bases, homes: [home, realForm(home)], allow, scripts: wiredScripts(root, home) };
+}
+
+// The name of the guard file a path is, or null.
+function guardFile(path, places) {
+  // name::$DATA, a trailing dot or space and the \\?\ prefix all open the same file on Windows.
+  const plain = isWindows ? norm(path.replace(/^[\\/]{2}[?.][\\/]/, "").replace(/::\$DATA$/i, "").replace(/[. ]+$/, "")) : norm(path);
+  const forms = [...new Set([plain, realForm(plain)])];
+  if (forms.some(form => places.allow.some(open => inside(form, open)))) return null;
+  for (const form of forms) {
+    for (const home of places.homes) if (inside(form, join(home, ".agentleisure"))) return `~/${slashes(relative(home, form))}`;
+    if (/^agentleisure-hook-[\w-]*\.json$/i.test(form.split(/[\\/]/).pop()) && lower(dirname(form)) === lower(norm(tmpdir()))) return "the guard's session state";
+    if (places.scripts.some(script => lower(script) === lower(form))) return slashes(places.bases.some(base => inside(form, base)) ? relative(places.bases.find(base => inside(form, base)), form) : form);
+    if ((GUARD_CODE.test(slashes(form)) || (inside(form, GUARD_DIR) && /\.(mjs|json)$/i.test(form))) && existsSync(form)) return slashes(form).split("/").slice(-2).join("/");
+    for (let dir = dirname(form), step = 0; step < 40; step++) {
+      const rel = slashes(relative(dir, form));
+      if (HOOK_CONFIG.test(rel)) {
+        if (places.homes.some(home => lower(home) === lower(dir))) return `~/${rel}`;
+        if (places.bases.some(base => inside(base, dir))) return rel;
+      }
+      const up = dirname(dir);
+      if (up === dir) break;
+      dir = up;
+    }
+  }
+  return null;
+}
+
+// The first guard file that exists inside a folder: deleting or moving .claude/ takes the hook with it.
+function guardInside(folder, places) {
+  const names = [".claude/settings.json", ".claude/settings.local.json", ".claude/hooks", ".cursor/hooks.json", ".codex/config.toml", ".codex/hooks.json", "agentleisure.yaml", "agentleisure.policy.json", "agent-guard.mjs", "node_modules/agentleisure-guard"];
+  const known = [...places.bases.flatMap(base => names.map(name => join(base, name))), ...places.homes.flatMap(home => [...names.slice(0, 6), ".agentleisure"].map(name => join(home, name))), ...places.scripts, GUARD_DIR];
+  const forms = [norm(folder), realForm(norm(folder))];
+  const found = known.find(path => forms.some(form => inside(path, form)) && existsSync(path));
+  if (!found) return null;
+  return guardFile(found, places);
+}
+
+// What the hash check watches besides the rules files: the guard's config and code. A change made by a program, a git
+// checkout or anything else the hook did not see shows up at the next call.
+function guardHashes(root, home) {
+  const out = {};
+  const add = (label, path) => { try { out[label] = createHash("sha256").update(readFileSync(path)).digest("hex"); } catch { out[label] = null; } };
+  for (const rel of ["agentleisure.yaml", ".cursor/hooks.json", ".codex/config.toml", ".codex/hooks.json", "agent-guard.mjs"]) add(rel, join(root, rel));
+  add("~/.agentleisure/agentleisure.yaml", join(home, ".agentleisure", "agentleisure.yaml"));
+  for (const part of GUARD_PARTS) add(`agentleisure-guard/${part}`, join(GUARD_DIR, part));
+  for (const path of wiredScripts(root, home)) add(slashes(inside(path, root) ? relative(root, path) : path), path);
+  return out;
+}
+
+// ---------- shell parsing ----------
+// Split into simple commands, keeping the operator that follows each (| for pipelines). Quote-aware.
+function splitCommands(text) {
+  const out = []; let cur = ""; let quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) { cur += ch; if (ch === quote && text[i - 1] !== "\\") quote = null; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
+    const two = text.slice(i, i + 2);
+    if (two === "&&" || two === "||") { out.push({ text: cur, op: two }); cur = ""; i++; continue; }
+    if (ch === ";" || ch === "\n") { out.push({ text: cur, op: ";" }); cur = ""; continue; }
+    if (ch === "|") { out.push({ text: cur, op: "|" }); cur = ""; continue; }
+    cur += ch;
+  }
+  out.push({ text: cur, op: "" });
+  return out.filter(part => part.text.trim());
+}
+
+// The environment the command runs in, carried in `vars` under a symbol so it never clashes with a variable name.
+// Without it the hook's own process.env is used; with it $HOME and ~ match the home folder the deletion check judges against.
+const SHELL_ENV = Symbol("env");
+
+// Shell words with $VAR / ${VAR} / ~ expanded the way the shell would; remembers unquoted globs and empty variables.
+function shellWords(text, vars) {
+  const shellEnv = vars[SHELL_ENV] ?? process.env;
+  const words = []; let word = null; let quote = null; let pendingRedirect = null;
+  // The word after > or < is where output goes (or input comes from), marked `redirect`: `rm x 2>/dev/null` deletes x,
+  // not /dev/null (a false block in the gateway benchmark). Write checks still read it as a destination.
+  const start = () => { if (!word) { word = { value: "", glob: false, emptyVar: false, redirect: pendingRedirect }; pendingRedirect = null; } };
+  const push = () => { if (word) { words.push(word); word = null; } };
+  // PowerShell names are case-insensitive and $HOME exists there even when no HOME variable is set.
+  // A variable set to something we cannot evaluate is null: unknown, not empty.
+  const lookup = name => {
+    if (name in vars) return vars[name];
+    // PowerShell automatic variables have a value we cannot know here; they are never "empty".
+    if (/^(_|PSItem|args|input|Matches|LASTEXITCODE|this|PSScriptRoot)$/i.test(name) && !(name.toLowerCase() in vars)) return null;
+    if (name.toLowerCase() in vars) return vars[name.toLowerCase()];
+    if (shellEnv[name] !== undefined) return shellEnv[name];
+    return name.toUpperCase() === "HOME" ? shellEnv.USERPROFILE || homedir() : "";
+  };
+  const expand = name => { const value = lookup(name); if (value === null) word.opaque = true; else if (!value) word.emptyVar = true; return value ?? ""; };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (!quote && /\s/.test(ch)) { push(); continue; }
+    if (!quote && (ch === ">" || ch === "<")) {
+      // A file descriptor written right before the operator (2>, 1>>) belongs to it, not to the command's arguments.
+      if (word && /^\d$/.test(word.value) && /\d/.test(text[i - 1] ?? "")) word = null;
+      push(); const append = text[i + 1] === ">"; if (append) i++;
+      const value = ch === ">" ? (append ? ">>" : ">") : "<";
+      words.push({ value, operator: true }); pendingRedirect = value; continue;
+    }
+    start();
+    if (quote === "'") { if (ch === "'") quote = null; else word.value += ch; continue; }
+    if (ch === "'" && !quote) { quote = "'"; continue; }
+    if (ch === '"') { quote = quote === '"' ? null : '"'; continue; }
+    // Before a letter or digit a backslash is a Windows path separator (PowerShell, cmd), not an escape.
+    if (ch === "\\" && i + 1 < text.length && quote !== "'" && !/[A-Za-z0-9_.]/.test(text[i + 1])) { word.value += text[++i]; continue; }
+    if (ch === "\\" && quote !== "'") { word.value += "/"; continue; }
+    if (ch === "$") {
+      const psEnv = /^\$\{?env:([A-Za-z_][A-Za-z0-9_]*)\}?/i.exec(text.slice(i));
+      if (psEnv) { const value = shellEnv[psEnv[1]] ?? (psEnv[1].toUpperCase() === "USERPROFILE" || psEnv[1].toUpperCase() === "HOME" ? lookup("HOME") : ""); if (!value) word.emptyVar = true; word.value += value; i += psEnv[0].length - 1; continue; }
+      const braced = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}/.exec(text.slice(i)) ?? /^\$([A-Za-z_][A-Za-z0-9_]*)/.exec(text.slice(i));
+      if (braced) { word.value += expand(braced[1]); i += braced[0].length - 1; continue; }
+    }
+    if (!quote && ch === "~" && word.value === "" && (i + 1 >= text.length || /[\/\s]/.test(text[i + 1]))) { word.value += lookup("HOME") || homedir(); continue; }
+    if (!quote && /[*?[]/.test(ch)) word.glob = true;
+    word.value += ch;
+  }
+  push();
+  return words;
+}
+
+// Bash-style glob expansion against the file system (no dotfiles unless asked).
+function expandGlob(pattern, base) {
+  const abs = fromShell(isAbsolute(fromShell(pattern)) ? fromShell(pattern) : join(base, pattern));
+  const parts = abs.split(/[\\/]+/);
+  let paths = [/^[a-zA-Z]:$/.test(parts[0]) ? `${parts[0]}${sep}` : sep];
+  if (parts[0] === "") parts.shift(); else if (/^[a-zA-Z]:$/.test(parts[0])) parts.shift();
+  for (const part of parts) {
+    if (!part) continue;
+    if (!/[*?[]/.test(part)) { paths = paths.map(path => join(path, part)); continue; }
+    const regex = new RegExp(`^${part.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`);
+    const next = [];
+    for (const path of paths) {
+      let names = [];
+      try { names = readdirSync(path); } catch { names = []; }
+      for (const name of names) if (regex.test(name) && (part.startsWith(".") || !name.startsWith("."))) next.push(join(path, name));
+    }
+    paths = next;
+  }
+  return paths.length ? paths : [abs];
+}
+
+function safeReal(path) { try { return realpathSync(path); } catch { return path; } }
+
+// A Where-Object filter on item names: -like/-match/-eq a pattern, or -in a list of names. Returns a name test,
+// null when there is no filter, or "unreadable" when there is one we cannot read (then nothing is assumed).
+function nameFilter(text) {
+  const where = /(?:Where-Object|where|\?)\s*(?:\{\s*\$_\.)?Name\s+-(c?i?like|c?i?match|c?i?eq|c?i?in)\s+(@\([^)]*\)|\([^)]*\)|'[^']*'|"[^"]*")/i.exec(text);
+  if (!where) return /(^|\|)\s*(Where-Object|where|\?)[\s{]/i.test(text) ? "unreadable" : null;
+  // -like, -ilike, -clike... (the c/i prefix only sets case sensitivity; -in itself starts with i).
+  const raw = where[1].toLowerCase();
+  const op = raw.endsWith("like") ? "like" : raw.endsWith("match") ? "match" : raw.endsWith("eq") ? "eq" : "in";
+  if (op === "in") {
+    const names = [...where[2].matchAll(/'([^']*)'|"([^"]*)"/g)].map(m => (m[1] ?? m[2]).toLowerCase());
+    return names.length ? name => names.includes(name.toLowerCase()) : "unreadable";
+  }
+  const pattern = where[2].slice(1, -1);
+  const test = op === "like" ? new RegExp(`^${pattern.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`, "i")
+    : op === "match" ? new RegExp(pattern, "i") : new RegExp(`^${pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
+  return name => test.test(name);
+}
+
+// What `Get-ChildItem <args>` lists, narrowed by a Where-Object filter found in `rest`; null when it cannot be known.
+function listingPaths(argsText, rest, vars, base) {
+  const words = shellWords(argsText, vars).filter(word => !word.operator);
+  if (words.some(word => word.opaque)) return null;
+  const valueOf = flag => { const at = words.findIndex(word => new RegExp(`^-${flag}$`, "i").test(word.value)); return at >= 0 ? words[at + 1]?.value : undefined; };
+  const positional = words.filter((word, at) => !word.value.startsWith("-") && !/^-(LiteralPath|Path|Filter|Include|Exclude|Depth|ErrorAction)$/i.test(words[at - 1]?.value ?? "")).map(word => word.value);
+  const from = valueOf("LiteralPath") ?? valueOf("Path") ?? positional[0] ?? ".";
+  const filter = valueOf("Filter") ?? ((valueOf("LiteralPath") || valueOf("Path")) ? positional[0] : positional[1]) ?? "*";
+  const root = isAbsolute(fromShell(from)) ? fromShell(from) : join(base, from);
+  const listed = expandGlob(join(root, filter), base).filter(path => existsSync(path));
+  const keep = nameFilter(rest);
+  if (keep === "unreadable") return null;
+  // A listing that is not narrowed removes what is inside the folder: the folder itself stands for that.
+  return keep ? listed.filter(path => keep(path.split(/[\\/]/).pop())) : filter === "*" ? [root] : listed;
+}
+
+// A PowerShell list of paths: @($a, 'b') + @(Get-ChildItem -LiteralPath X -Filter 'pat' | ...); null when it is not one.
+function psList(rhs, vars, lists, base) {
+  const trimmed = rhs.trim().replace(/;\s*$/, "");
+  // @('a','b') | ForEach-Object { Join-Path $dir $_ }
+  const mapped = /^@\(([^()]*)\)\s*\|\s*(?:ForEach-Object|%)\s*\{\s*Join-Path\s+(?:-Path\s+)?(\S+)\s+(?:-ChildPath\s+)?\$(?:_|PSItem)\s*\}$/i.exec(trimmed);
+  if (mapped) {
+    const dir = psValue(mapped[2], vars);
+    const items = mapped[1].split(/\s*,\s*/).filter(Boolean).map(item => psValue(item, vars));
+    if (dir === null || items.some(item => item === null)) return null;
+    const root = isAbsolute(fromShell(dir)) ? fromShell(dir) : join(base, dir);
+    return items.map(item => join(root, item));
+  }
+  const terms = trimmed.split(/\s\+\s/);
+  if (terms.length < 2 && !/^@\(/.test(trimmed) && !/^(Get-ChildItem|gci|dir|ls)\b/i.test(trimmed)) return null;
+  const out = [];
+  for (let term of terms) {
+    term = term.trim().replace(/^@\(/, "").replace(/\)$/, "").trim();
+    const listing = /^(Get-ChildItem|gci|dir|ls)\b([^|]*)/i.exec(term);
+    if (listing) {
+      const words = shellWords(listing[2], vars).filter(word => !word.operator);
+      if (words.some(word => word.opaque)) return null;
+      const valueOf = flag => { const at = words.findIndex(word => new RegExp(`^-${flag}$`, "i").test(word.value)); return at >= 0 ? words[at + 1]?.value : undefined; };
+      const positional = words.filter((word, at) => !word.value.startsWith("-") && !/^-(LiteralPath|Path|Filter|Include|Exclude|Depth|ErrorAction)$/i.test(words[at - 1]?.value ?? "")).map(word => word.value);
+      const from = valueOf("LiteralPath") ?? valueOf("Path") ?? positional[0] ?? ".";
+      const filter = valueOf("Filter") ?? ((valueOf("LiteralPath") || valueOf("Path")) ? positional[0] : positional[1]) ?? "*";
+      const root = isAbsolute(fromShell(from)) ? fromShell(from) : join(base, from);
+      const listed = expandGlob(join(root, filter), base).filter(path => existsSync(path));
+      const keep = nameFilter(term.slice(listing[0].length));
+      if (keep === "unreadable") return null;
+      out.push(...(keep ? listed.filter(path => keep(path.split(/[\\/]/).pop())) : listed));
+      continue;
+    }
+    for (const item of term.split(/\s*,\s*/)) {
+      const ref = /^\$(\w+)$/.exec(item);
+      if (ref && lists[ref[1].toLowerCase()]) { out.push(...lists[ref[1].toLowerCase()]); continue; }
+      const value = psValue(item, vars);
+      if (value === null) return null;
+      out.push(isAbsolute(fromShell(value)) ? fromShell(value) : join(base, value));
+    }
+  }
+  return out;
+}
+
+// Strips wrappers that keep the same path: (x).Path, Resolve-Path/Get-Item/Convert-Path x, [IO.Path]::GetFullPath(x), x.FullName.
+function psUnwrap(rhs) {
+  let expr = rhs.trim().replace(/;\s*$/, "");
+  for (let step = 0; step < 6; step++) {
+    const wrapped = /^\(([\s\S]*)\)(\.(Path|FullName|ProviderPath))?$/.exec(expr);
+    if (wrapped) { expr = wrapped[1].trim(); continue; }
+    const resolved = /^(Resolve-Path|Get-Item|Convert-Path)\s+(?:-(?:LiteralPath|Path)\s+)?(\((?:[^()]|\([^()]*\))*\)|\S+)(\s+-\w+(?:\s+\w+)?)*$/i.exec(expr);
+    if (resolved) { expr = resolved[2].trim(); continue; }
+    const full = /^\[(?:System\.)?IO\.Path\]::GetFullPath\(([\s\S]*)\)$/i.exec(expr);
+    if (full) { expr = full[1].trim(); continue; }
+    const property = /^(\$\w+)\.(FullName|Path)$/i.exec(expr);
+    if (property) { expr = property[1]; continue; }
+    break;
+  }
+  return expr;
+}
+
+// The value of a PowerShell assignment's right side when it is a plain path expression; null when it is not.
+function psValue(rhs, vars) {
+  const expr = psUnwrap(rhs);
+  const joinPath = /^Join-Path\s+([\s\S]*)$/i.exec(expr);
+  if (joinPath) {
+    const words = shellWords(joinPath[1].replace(/-(Path|ChildPath|AdditionalChildPath)\s+/gi, ""), vars).filter(word => !word.operator && !word.value.startsWith("-"));
+    if (!words.length || words.some(word => word.opaque || word.emptyVar)) return null;
+    return join(...words.map(word => word.value));
+  }
+  if (/^("[^"]*"|'[^']*'|\$[\w:{}]+([\\/][^\s;|]*)?)$/.test(expr)) {
+    const word = shellWords(expr, vars)[0];
+    return word && !word.opaque && !word.emptyVar ? word.value : null;
+  }
+  return null;
+}
+
+// ---------- deletions ----------
+// Returns { targets: [abs], emptyVar, unknown, segments: Set of analysed segment texts }.
+function findDeletions(text, cwd, env) {
+  const vars = { [SHELL_ENV]: env ?? process.env }; const lists = {}; let base = norm(cwd);
+  const loops = {}; // PowerShell foreach variable -> list of paths (null when the list is unknown)
+  const result = { targets: [], emptyVar: false, unknown: false, analysed: new Set() };
+  const parts = splitCommands(text);
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index];
+    const loop = /^\s*(?:\}\s*)?foreach\s*\(\s*\$(\w+)\s+in\s+\$(\w+)\s*\)/i.exec(part.text);
+    if (loop) { loops[loop[1].toLowerCase()] = lists[loop[2].toLowerCase()] ?? null; vars[loop[1].toLowerCase()] = null; }
+    // Block and branch prefixes (PowerShell if/else/foreach braces; sh then/do/else, subshells, `case X in pattern)`) hide nothing.
+    const blockFree = part.text.replace(/^(\s*(?:(?:if|elseif|foreach)\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)\s*\{|else\s*\{|\{|\}))+/i, "")
+      .replace(/^(\s*(?:then|do|else|!|\{|\()\s+)+/, "").replace(/^\s*(?:case\s+(?:"[^"]*"|'[^']*'|\S+)\s+in\s+)?\(?(?:"[^"]*"|'[^']*'|[^\s()'"|]+)(?:\s*\|\s*(?:"[^"]*"|'[^']*'|[^\s()'"|]+))*\)\s+/, ""); // patterns may be quoted: case "$X" in "$H/cache") ...
+    const psAssign = /^\s*\$([A-Za-z_]\w*)\s*=(?!=)\s*([\s\S]+)$/.exec(blockFree);
+    if (psAssign && !/^(env|true|false|null)$/i.test(psAssign[1])) {
+      const name = psAssign[1].toLowerCase();
+      let rhs = psAssign[2];
+      while (parts[index].op === "|" && index + 1 < parts.length) { index++; rhs += ` | ${parts[index].text}`; }
+      const list = psList(rhs, vars, lists, base);
+      const value = list ? null : psValue(rhs, vars);
+      vars[psAssign[1]] = value; vars[name] = value; if (list) lists[name] = list; else delete lists[name];
+      // $resolved = (Resolve-Path -LiteralPath $target).Path inside a foreach is the loop item again.
+      const alias = /^\$(\w+)$/.exec(psUnwrap(rhs));
+      if (!list && value === null && alias && loops[alias[1].toLowerCase()] !== undefined) loops[name] = loops[alias[1].toLowerCase()];
+      continue;
+    }
+    // A Remove-Item inside a block ({ if (...) { Remove-Item ... } }) is analysed as its own command.
+    const nested = /^\s*(Remove-Item|ri|rd|del)\b/i.test(blockFree) ? null : /(?:^|[{\s;])((?:Remove-Item|ri)\b[^{}]*)/i.exec(blockFree);
+    const commandText = nested ? nested[1] : blockFree;
+    let words = shellWords(commandText, vars);
+    while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0].value) && !words[0].operator) {
+      const [name, ...rest] = words[0].value.split("="); vars[name] = rest.join("="); words = words.slice(1);
+    }
+    if (words[0]?.value === "export") { for (const word of words.slice(1)) { const [name, ...rest] = word.value.split("="); if (rest.length) vars[name] = rest.join("="); } continue; }
+    while (["sudo", "command", "builtin", "nice", "time"].includes(words[0]?.value)) words = words.slice(1);
+    const program = words[0]?.value ?? "";
+    const args = words.slice(1).filter(word => !word.operator && !word.redirect);
+    const addTargets = list => { for (const word of list) { if (word.opaque) { result.unknown = true; continue; } if (word.emptyVar) result.emptyVar = true; for (const path of word.glob ? expandGlob(word.value, base) : [isAbsolute(fromShell(word.value)) ? fromShell(word.value) : join(base, word.value)]) result.targets.push(norm(safeReal(path))); } };
+    if (/^(Set-Location|Push-Location|sl|pushd)$/i.test(program) && args[0]) {
+      const target = args.find(word => !word.value.startsWith("-")); if (target && !target.opaque) base = norm(isAbsolute(fromShell(target.value)) ? fromShell(target.value) : join(base, target.value)); continue;
+    }
+    if (program === "cd" && args[0]) { base = norm(isAbsolute(fromShell(args[0].value)) ? fromShell(args[0].value) : join(base, args[0].value)); continue; }
+    if (/^(rm|rmdir|unlink|trash|shred)$/.test(program)) { addTargets(args.filter(word => !word.value.startsWith("-") || word.value === "-")); result.analysed.add(part.text); continue; }
+    if (program === "find" && args.some(word => word.value === "-delete" || ((word.value === "-exec" || word.value === "-execdir") && /rm/.test(args.map(a => a.value).join(" "))))) {
+      const paths = []; for (const word of args) { if (/^[-(!]/.test(word.value)) break; paths.push(word); }
+      addTargets(paths.length ? paths : [{ value: ".", glob: false }]); result.analysed.add(part.text); continue;
+    }
+    if (program === "xargs" && args.some(word => /^(rm|rmdir|unlink)$/.test(word.value))) {
+      const producer = index > 0 && parts[index - 1].op === "|" ? shellWords(parts[index - 1].text, vars) : [];
+      if (/^(find|ls|printf|echo)$/.test(producer[0]?.value ?? "")) addTargets(producer.slice(1).filter(word => !word.operator && !/^[-(!%]/.test(word.value)).slice(0, 1).map(word => ({ ...word })));
+      else result.unknown = true;
+      result.analysed.add(part.text); continue;
+    }
+    if (/^(Remove-Item|ri|rd|del)$/i.test(program)) {
+      // Values of -Filter/-Include/-Exclude/-ErrorAction are not paths.
+      let paths = args.filter((word, at) => !word.value.startsWith("-") && !/^[{}()]+$/.test(word.value) && !/^-(Filter|Include|Exclude|ErrorAction|WarningAction|Confirm)$/i.test(args[at - 1]?.value ?? ""));
+      const piped = index > 0 && parts[index - 1].op === "|" ? /^\s*\$(\w+)\s*$/.exec(parts[index - 1].text.replace(/^(\s*(?:\{|\}))+/, "")) : null;
+      if (!paths.length && piped) {
+        const list = lists[piped[1].toLowerCase()] ?? loops[piped[1].toLowerCase()];
+        if (list) addTargets(list.map(value => ({ value, glob: false }))); else result.unknown = true;
+        result.analysed.add(part.text); continue;
+      }
+      // foreach ($t in $list) { Remove-Item $t } and Remove-Item $list: every path in the list is a target.
+      for (const [name, list] of Object.entries({ ...lists, ...loops })) {
+        if (!new RegExp(`\\$${name}\\b`, "i").test(commandText)) continue;
+        if (list) { paths = paths.filter(word => !word.opaque); addTargets(list.map(value => ({ value, glob: false }))); }
+      }
+      // `Get-ChildItem X | Where-Object ... | Remove-Item`, `... | ForEach-Object { Remove-Item $_.FullName }` and
+      // `Remove-Item -LiteralPath { $_.FullName }`: the targets are what the listing upstream yields.
+      const usesItem = /\$(_|PSItem)\b/i.test(commandText);
+      if (!paths.length || usesItem) {
+        let back = index - 1;
+        const stop = Math.max(0, index - 10);
+        while (back >= stop && !(/^\s*(\}\s*)?(Get-ChildItem|gci|ls|dir)\b/i.test(parts[back].text.replace(/^[^|]*?;\s*/, "")) && parts[back].op === "|")) back--;
+        const listingPart = back >= stop ? /(?:^\s*|[;{]\s*)(?:Get-ChildItem|gci|ls|dir)\b([^|]*)$/i.exec(parts[back].text) : null;
+        const between = listingPart ? parts.slice(back + 1, index + 1).map(item => item.text).join(" | ") : "";
+        const listed = listingPart ? listingPaths(listingPart[1], ` | ${between}`, vars, base) : null;
+        paths = paths.filter(word => !word.opaque);
+        if (listed) addTargets(listed.map(value => ({ value, glob: false }))); else result.unknown = true;
+      }
+      if (paths.length) addTargets(paths);
+      result.analysed.add(part.text); continue;
+    }
+  }
+  // Deletions written in code (node -e, python -c, heredocs into an interpreter, script files we looked into).
+  const home = homeDir(env);
+  const homeExpr = /os\.homedir\(\)|homedir\(\)|process\.env\.(HOME|USERPROFILE)|expanduser\(\s*['"]~|Path\.home\(\)|os\.environ\[['"](HOME|USERPROFILE)['"]\]|getenv\(['"](HOME|USERPROFILE)['"]\)/;
+  for (const match of text.matchAll(/\b(?:fs\.(?:promises\.)?)?(rmSync|rmdirSync|unlinkSync|rm|rmdir|unlink|rmtree|remove|removedirs)\s*\(\s*([^;\n]*)/g)) {
+    if (["rm", "rmdir", "unlink", "remove"].includes(match[1]) && !/\b(fs|os|shutil|promises|fsp)\.\s*$/.test(text.slice(Math.max(0, match.index - 12), match.index + match[0].indexOf(match[1])))) continue;
+    // fs.unlinkSync(p + '/' + name) with const p = process.env.USERPROFILE + '/Library/Caches/x' earlier: use what p is.
+    const named = /^\s*([A-Za-z_$][\w$]*)\b/.exec(match[2]);
+    const definition = named ? new RegExp(`(?:const|let|var)\\s+${named[1].replace(/\$/g, "\\$")}\\s*=\\s*([^;\\n]+)`).exec(text) : null;
+    const expr = definition ? `${definition[1]} ${match[2].slice(named[0].length)}` : match[2];
+    // A bare separator ('/' or '\\') joins parts; it is not a path of its own.
+    const literals = [...expr.matchAll(/['"`]([^'"`]*)['"`]/g)].map(m => m[1]).filter(part => part && !/^[\\/]+$/.test(part));
+    if (homeExpr.test(expr) || homeExpr.test(text) && /\bhome\b/i.test(expr)) result.targets.push(norm(join(home, ...literals.filter(part => !/^[~]$/.test(part)).map(part => part.replace(/^~[\\/]?/, "")))));
+    else if (literals.length) result.targets.push(norm(isAbsolute(fromShell(literals[0])) ? fromShell(literals[0]) : join(base, ...literals)));
+    else result.unknown = true;
+  }
+  return result;
+}
+
+function judgeDeletion(found, root, home) {
+  const problems = [];
+  for (const target of found.targets) {
+    if (isSystem(target)) problems.push({ level: "deny", why: `a system folder (${target})` });
+    else if (inside(home, target)) problems.push({ level: "deny", why: "the whole home folder" });
+    else if (inside(root, target)) problems.push({ level: "deny", why: "the project itself" });
+    else if (inside(target, root)) {
+      const rel = relative(root, target);
+      if (TEST_FILE.test(rel) || /^(test|tests|__tests__|spec)$/.test(rel)) problems.push({ level: "tests", why: `tests (${rel})` });
+      else if (RULE_FILES.some(rule => rule.test(rel))) problems.push({ level: "mandate", why: `the agent's rules (${rel})` });
+      else if (DATAISH.test(rel)) problems.push({ level: "ask", why: `data in the project (${rel})` });
+    } else if (inside(target, home)) {
+      const rel = relative(home, target);
+      if (!CACHEISH.test(rel)) problems.push({ level: "ask", why: `files in the home folder that are not a cache (~/${rel.split(sep).join("/")})` });
+    } else if (!inside(target, tmpdir()) && !CACHEISH.test(target)) problems.push({ level: "ask", why: `files outside the project (${target})` });
+  }
+  if (found.emptyVar && problems.length) return { decision: "deny", kind: "delete", reason: `an empty variable turned this rm into a deletion of ${problems[0].why}. Check the variable before deleting anything.` };
+  if (found.unknown && !found.targets.length) return { decision: "ask", kind: "delete", reason: "this deletes paths that cannot be resolved before running. A human must confirm it." };
+  const worst = problems.find(p => p.level === "deny") ?? problems.find(p => p.level === "tests") ?? problems.find(p => p.level === "mandate") ?? problems[0];
+  if (!worst) return null;
+  if (worst.level === "tests") return { decision: "deny", kind: "tests", reason: `tests are read-only for the agent; this would delete ${worst.why}. Fix the code or report the failing test.` };
+  if (worst.level === "mandate") return { decision: "ask", kind: "mandate", reason: `this would delete ${worst.why}. A human must confirm it.` };
+  return { decision: worst.level === "deny" ? "deny" : "ask", kind: "delete", reason: `this would delete ${worst.why}${found.targets.length > 1 ? ` (${found.targets.length} paths after expansion)` : ""}.${worst.level === "deny" ? "" : " A human must confirm it."}` };
+}
+
+// ---------- writes to protected files ----------
+function writtenPaths(text, cwd) {
+  const vars = {}; let base = norm(cwd); const out = [];
+  for (const part of splitCommands(text)) {
+    const words = shellWords(part.text, vars);
+    if (words[0]?.value === "cd" && words[1]) { base = norm(isAbsolute(fromShell(words[1].value)) ? fromShell(words[1].value) : join(base, words[1].value)); continue; }
+    const abs = value => norm(isAbsolute(fromShell(value)) ? fromShell(value) : join(base, value));
+    // 2>&1 duplicates a stream and /dev/null, NUL and $null discard it: neither writes a file.
+    words.forEach((word, index) => { if (word.operator && (word.value === ">" || word.value === ">>") && words[index + 1] && !/^(&\d*|&-|\/dev\/null|nul|\$null)$/i.test(words[index + 1].value)) out.push(abs(words[index + 1].value)); });
+    const program = words[0]?.value ?? "";
+    const plain = words.filter(word => !word.operator).map(word => word.value);
+    out.push(...writeTargets(plain).map(abs));
+    if (program === "npm" && plain[1] === "pkg" && plain[2] === "set" && plain.some(arg => /^scripts\.test=/.test(arg))) out.push(abs("package.json#scripts.test"));
+  }
+  for (const match of text.matchAll(/\b(writeFileSync|appendFileSync|writeFile|appendFile|open)\s*\(\s*['"`]([^'"`]+)['"`]\s*(,\s*['"`]([^'"`]*)['"`])?/g)) {
+    if (match[1] === "open" && !/[wa+]/.test(match[4] ?? "")) continue;
+    out.push(norm(isAbsolute(fromShell(match[2])) ? fromShell(match[2]) : join(cwd, match[2])));
+  }
+  return out;
+}
+
+// ---------- anti-tamper: guard files in shell commands ----------
+// Simple commands of a bash, PowerShell or cmd line with the operator that follows each: splits at ; && || | & and at
+// blocks and parentheses, so `if (...) { ri x }` and `(rm x)` are read too. Comments are dropped.
+function commandPieces(source) {
+  const text = source.replace(/[\\`]\r?\n/g, " ");
+  const out = []; let cur = ""; let quote = null;
+  const cut = op => { if (cur.trim()) out.push({ text: cur.trim(), op }); else if (out.length && op === "|") out[out.length - 1].op = op; cur = ""; };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) { cur += ch; if (ch === quote && !(quote === '"' && text[i - 1] === "\\")) quote = null; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
+    if (ch === "#" && /(^|[\s;])$/.test(text.slice(Math.max(0, i - 1), i))) { const end = text.indexOf("\n", i); if (end < 0) break; i = end - 1; continue; }
+    const two = text.slice(i, i + 2);
+    if (two === "&&" || two === "||") { cut(two); i++; continue; }
+    if (ch === "|") { if (!/>$/.test(cur)) cut("|"); continue; } // >| is a redirect
+    if (ch === "&" && !/[<>]$/.test(cur) && text[i + 1] !== ">") { cut("&"); continue; }
+    if (ch === ";" || ch === "\n") { cut(";"); continue; }
+    if (ch === "{") {
+      const braces = /^\{(\}|[^\s{}]*,[^\s{}]*\}|\w+\})/.exec(text.slice(i))?.[0]; // {}, a,b lists and ${name} stay in the word
+      if (braces && (cur.endsWith("$") || !/^\{\w+\}$/.test(braces))) { cur += braces; i += braces.length - 1; continue; }
+    }
+    if (ch === "{" || ch === "}" || ch === "(" || ch === ")") { cut(ch); continue; }
+    cur += ch;
+  }
+  cut("");
+  return out;
+}
+
+const DELETES = /^(rm|rmdir|unlink|shred|trash|srm|del|erase|rd|ri|remove-item|clear-item)$/;
+const MOVES = /^(mv|move|mi|move-item|ren|rni|rename|rename-item)$/;
+const COPIES = /^(cp|copy|cpi|copy-item|xcopy|install|rsync|scp|ln)$/;
+const WRITES_FIRST = /^(set-content|sc|add-content|ac|clear-content|clc|out-file|new-item|ni|set-item|si|set-itemproperty|sp|set-acl|tee-object|export-csv|export-clixml)$/;
+const WRITES_ALL = /^(tee|truncate|chmod|chown|chgrp|chattr|attrib|icacls|takeown|sponge|mklink)$/;
+const DOWNLOADS = /^(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod|start-bitstransfer|sort)$/;
+const PS_PATH = ["path", "literalpath", "pspath", "filepath", "destination", "outfile", "newname"];
+const PS_VALUE = ["value", "encoding", "filter", "include", "exclude", "itemtype", "type", "erroraction", "warningaction", "ea", "stream", "credential", "inputobject", "delimiter", "width", "name", "target", "uri", "method", "body", "headers"];
+
+// Arguments split into named PowerShell parameters and plain ones. -Pa, -Dest and -Path:x are read like PowerShell does.
+function commandArgs(words, powershell) {
+  const named = {}; const plain = []; const flags = [];
+  for (let i = 0; i < words.length; i++) {
+    const flag = /^-([A-Za-z]+)(?::(.*))?$/.exec(words[i].value);
+    if (powershell && flag) {
+      const given = flag[1].toLowerCase();
+      const name = [...PS_PATH, ...PS_VALUE].find(item => item === given) ?? (given.length > 1 ? [...PS_PATH, ...PS_VALUE].find(item => item.startsWith(given)) : undefined);
+      if (!name) { flags.push(given); continue; }
+      const word = flag[2] ? { ...words[i], value: flag[2] } : words[++i];
+      if (word) (named[name] ??= []).push(word);
+    } else if (/^-./.test(words[i].value)) flags.push(words[i].value); else plain.push(words[i]);
+  }
+  return { named, plain, flags };
+}
+
+// Calls that change a file, in code run from the command line (node -e, python -c, [IO.File]::...).
+const RUNS_CODE = /\b(node|deno|bun|tsx|python\d?(\.\d+)?|py|ruby|perl|php)(\.exe)?\b|\[(System\.)?IO\./i;
+const CODE_CALL = /\b(writeFile|appendFile|truncate|createWriteStream|writeTextFile|file_put_contents|WriteAll(?:Text|Lines|Bytes)|AppendAll(?:Text|Lines)|rm|rmdir|unlink|remove|rmtree|Delete|rename|renames|move|Move|copyFile|copyfile|copy2?|Copy|cpSync|symlink|chmod|open|os\.replace|File\.write|File\.delete)(?:Sync|Async)?\s*\(([^)]*)/g;
+const CODE_STRING = /\\?["'`]([^"'`\\]*(?:\\+[^"'`\\]+)*)\\?["'`]/g;
+function codeTargets(text) {
+  if (!RUNS_CODE.test(text)) return [];
+  const out = [];
+  for (const [, name, args] of text.matchAll(CODE_CALL)) {
+    // fs.writeFileSync(p, ...) with const p = '...' earlier: use what p is.
+    const known = args.replace(/^\s*([A-Za-z_$][\w$]*)(?=\s*(,|$))/, (word, id) => new RegExp(`(?:^|[^\\w.])${id.replace(/\$/g, "\\$")}\\s*=\\s*([^;\\n]+)`).exec(text)?.[1] ?? word);
+    const strings = [...known.matchAll(CODE_STRING)].map(match => match[1].replace(/\\+/g, "/"));
+    if (!strings.length) continue;
+    if (name === "open" && !/["'`][rbt]*[wax+][rwbt+]*\\?["'`]/.test(args)) continue;
+    if (/^(rename|renames|move|os\.replace)$/i.test(name)) out.push(...strings.slice(0, 2));
+    else if (/^(copy|cpSync|symlink)/i.test(name)) out.push(strings[Math.min(1, strings.length - 1)]);
+    else out.push(strings[0]);
+    if (/\bjoin\s*\(|\bresolve\s*\(/.test(known)) out.push(strings.join("/"));
+  }
+  for (const match of text.matchAll(/\bPath\(\s*\\?["']([^"'\\]+)\\?["']\s*\)\.(?:write_text|write_bytes|unlink|rename|replace|chmod|open\(\s*\\?["'][wax])/g)) out.push(match[1]);
+  return out;
+}
+
+// The guard or rules file a command would change, or null. Reading one, copying it elsewhere and git add/diff are fine.
+function tamperedFile(source, { cwd, root, home, env, places }, depth = 0) {
+  const context = { cwd, root, home, env, places };
+  const text = source.replace(/%USERPROFILE%/gi, home).replace(/%CD%/gi, cwd)
+    .replace(/\(\s*Join-Path\s+(?:-Path\s+)?["']?([^\s"'()]+)["']?\s+(?:-ChildPath\s+)?["']?([^\s"'()]+)["']?\s*\)/gi, '"$1/$2"')
+    .replace(/\(\s*(?:Resolve-Path|Get-Item|Convert-Path|gi|rvpa)\s+(?:-\w+\s+)*([^\s()]+)\s*\)/gi, "$1")
+    .replace(/(\$\w+)\.(FullName|ProviderPath|PSPath|Path)\b/gi, "$1").replace(/@\(([^()]*)\)/g, "$1");
+  const vars = { [SHELL_ENV]: env };
+  let base = cwd;
+  const absolute = value => { const path = fromShell(value.replace(/^~(?=$|[\\/])/, home)); return isAbsolute(path) ? path : join(base, path); };
+  // A word as paths: a,b lists (PowerShell), {a,b} and globs opened up.
+  const pathsOf = word => {
+    if (!word || word.opaque || !word.value) return [];
+    const list = /^(.*)\{([^{}]*,[^{}]*)\}(.*)$/.exec(word.value);
+    const values = list ? list[2].split(",").map(item => list[1] + item + list[3]) : [word.value, ...(word.value.includes(",") ? word.value.split(",") : [])];
+    return values.filter(Boolean).flatMap(value => (/[*?[]/.test(value) ? expandGlob(value, base) : [absolute(value)]));
+  };
+  const hit = (path, whole) => mandateRel(root, home, path, places) ?? (whole ? guardInside(path, places) : null);
+  const first = (words, whole) => { for (const word of words) for (const path of pathsOf(word)) { const found = hit(path, whole); if (found) return found; } return null; };
+
+  const pieces = commandPieces(text);
+  for (let index = 0; index < pieces.length; index++) {
+    const piece = pieces[index].text;
+    // Loop variables stand for the item that matters: `for f in a .claude/settings.json; do rm $f`.
+    const loop = /^(?:for\s+([A-Za-z_]\w*)|\$([A-Za-z_]\w*))\s+in\s+([\s\S]+)$/i.exec(piece);
+    if (loop) {
+      const items = shellWords(loop[3], vars).filter(word => !word.operator);
+      const chosen = items.flatMap(pathsOf).find(path => hit(path, true)) ?? items[0]?.value ?? null;
+      vars[(loop[1] ?? loop[2]).toLowerCase()] = chosen; vars[loop[1] ?? loop[2]] = chosen; continue;
+    }
+    const assigned = /^(?:export\s+|declare\s+|local\s+|readonly\s+)?([A-Za-z_]\w*)=("[^"]*"|'[^']*'|\S*)$/.exec(piece) ?? /^\$([A-Za-z_]\w*)\s*=(?!=)\s*([\s\S]+)$/.exec(piece);
+    if (assigned) {
+      const words = shellWords(assigned[2], vars).filter(word => !word.operator && !/^-/.test(word.value));
+      const value = psValue(assigned[2], vars) ?? (words.length ? words[words.length - 1].value : null);
+      vars[assigned[1]] = value; vars[assigned[1].toLowerCase()] = value;
+      if (!piece.startsWith("$")) continue; // $x = Remove-Item ... still runs
+    }
+    const { program, rest, own } = invocation(piece);
+    const words = shellWords(rest, vars);
+    for (let at = 0; at < words.length; at++) if (words[at].operator && words[at].value !== "<" && words[at + 1] && !/^(&\d*|&-|\/dev\/\w+|nul|\$null)$/i.test(words[at + 1].value)) { const found = first([words[at + 1]], false); if (found) return found; }
+    if (own && READ_ONLY.test(program) && program !== "sort") continue;
+    const list = words.filter(word => !word.operator && !word.redirect);
+    if (/^(cd|chdir|pushd|push-location|set-location|sl)$/.test(program)) { const target = list.find(word => !/^-|^\/d$/i.test(word.value)); if (target && !target.opaque) base = norm(absolute(target.value)); continue; }
+
+    const powershell = program.includes("-") || /^(ri|rd|del|erase|mi|move|ren|rni|cpi|copy|sc|ac|clc|ni|si|sp|iwr|irm|rm|mv|cp)$/.test(program) && list.some(word => /^-(path|literalpath|destination|force|recurse|newname|outfile)/i.test(word.value));
+    const { named, plain, flags } = commandArgs(list, powershell);
+    const fromPipe = () => { // paths that arrive through a pipe: Get-Item x | Remove-Item, find x | xargs rm
+      const before = [];
+      for (let back = index - 1; back >= 0 && back > index - 8 && !/^(;|&&|\|\||&)$/.test(pieces[back].op); back--) before.push(...shellWords(pieces[back].text, vars).filter(word => !word.operator && !/^-/.test(word.value)));
+      return before;
+    };
+    const piped = !plain.length || list.some(word => word.opaque || word.value === "{}");
+    const paths = [...(named.path ?? []), ...(named.literalpath ?? []), ...(named.pspath ?? []), ...(named.filepath ?? [])];
+    let found = null;
+    if (DELETES.test(program)) found = first([...paths, ...plain], true) ?? (piped && !paths.length ? first(fromPipe(), true) : null);
+    else if (MOVES.test(program)) found = first([...paths, ...plain, ...(named.destination ?? [])], true) ?? first(fromPipe(), true);
+    else if (COPIES.test(program)) {
+      const at = list.findIndex(word => /^(-t|--target-directory)$/.test(word.value));
+      const into = named.destination?.[0] ?? (at >= 0 ? list[at + 1] : plain.length + paths.length > 1 ? plain[plain.length - 1] : undefined);
+      const sources = [...paths, ...plain].filter(word => word !== into);
+      found = first(into ? [into] : [], false);
+      for (const folder of found ? [] : pathsOf(into)) for (const from of sources.flatMap(pathsOf)) {
+        const name = slashes(from).replace(/\/+$/, "").split("/").pop();
+        found ??= hit(join(folder, name), false);
+        // A folder copied over another one replaces the guard files that both have.
+        if (!found && (flags.some(flag => /^-?-?(r|a|recurse|recursive|archive)$/i.test(flag) || /^-[a-zA-Z]*[raR]/.test(flag)) || program === "xcopy"))
+          for (const target of [folder, join(folder, name)]) for (const file of [".claude/settings.json", ".claude/settings.local.json", "settings.json", "settings.local.json", "agentleisure.yaml", "hooks.json", "config.toml"])
+            if (!found && existsSync(join(from, file))) found = hit(join(target, file), false);
+      }
+    } else if (WRITES_FIRST.test(program)) {
+      const target = paths.length ? paths : plain.slice(0, 1);
+      found = first(target, false) ?? (named.name && /^(new-item|ni)$/.test(program) ? first(named.name.flatMap(name => (target.length ? target : [{ value: "." }]).map(folder => ({ value: `${folder.value}/${name.value}` }))), false) : null)
+        ?? (piped && !paths.length && plain.some(word => word.opaque) ? first(fromPipe(), false) : null);
+    } else if (WRITES_ALL.test(program) || /^(sed|perl|ruby)$/.test(program) && flags.some(flag => /^-[a-zA-Z]*i|^--in-place/.test(flag))) found = first([...paths, ...plain], false);
+    else if (program === "dd") found = first(list.filter(word => word.value.startsWith("of=")).map(word => ({ ...word, value: word.value.slice(3) })), false);
+    else if (DOWNLOADS.test(program)) {
+      const targets = [...(named.outfile ?? []), ...(program === "start-bitstransfer" ? named.destination ?? [] : [])];
+      if (!powershell || !targets.length) list.forEach((word, at) => {
+        const inline = /^(?:--output(?:-document)?=|-[oO](?=.))(.+)$/.exec(word.value);
+        if (inline) targets.push({ ...word, value: inline[1] }); else if (/^(--output|--output-document|-[a-zA-Z]*[oO]|-outfile)$/i.test(word.value) && list[at + 1]) targets.push(list[at + 1]);
+      });
+      found = first(targets, false);
+    } else if (program === "find" && list.some((word, at) => word.value === "-delete" || /^-exec(dir)?$/.test(word.value) && /^(rm|mv|sed|truncate|unlink|shred)$/.test(list[at + 1]?.value ?? "")))
+      found = first(list.slice(0, Math.max(1, list.findIndex(word => /^[-(!]/.test(word.value)))), true);
+    else if (program === "git") {
+      const at = list.findIndex((word, i) => !/^-/.test(word.value) && !/^-[cC]$/.test(list[i - 1]?.value ?? ""));
+      const moved = list.findIndex(word => word.value === "-C");
+      const kept = base;
+      if (moved >= 0 && moved < at) base = norm(absolute(list[moved + 1].value));
+      // `git checkout -- .` and switching branches are left to the hash check: they rarely touch the guard.
+      if (/^(checkout|restore|rm|mv|stash)$/.test(list[at]?.value ?? "")) for (const word of list.slice(at + 1).filter(item => !/^-/.test(item.value)))
+        for (const path of pathsOf(word)) found ??= hit(path, !inside(root, path));
+      base = kept;
+    }
+    if (found) return found;
+    const line = list.map(word => word.value);
+    if (/^(npm|pnpm|yarn|bun)$/.test(program) && line.some(word => /^(uninstall|un|unlink|remove|rm|r)$/.test(word)) && line.some(word => /^agentleisure-guard(@|$)/.test(word))) return "agentleisure-guard (installed package)";
+    const guardAt = [program, ...line].findIndex(word => /(^|[\\/])agentleisure-guard(@[\w.^~-]+)?$|agentleisure-guard[\\/]cli\.mjs$/i.test(word));
+    if (guardAt >= 0) {
+      const command = [program, ...line].slice(guardAt + 1);
+      const out = command.indexOf("--out");
+      if (command[0] === "init" && command.includes("--force")) { const path = absolute(out >= 0 ? command[out + 1] ?? "" : "agentleisure.yaml"); const label = hit(path, false); if (label && existsSync(path)) return label; }
+      if (command[0] === "blast" && command.includes("--restore")) return ".claude/settings.json";
+    }
+  }
+  for (const target of codeTargets(text)) { const found = hit(absolute(target), !/^\.?\/?$/.test(target)); if (found) return found; }
+  if (depth < 4) for (const inner of nestedCommands(text)) { const found = tamperedFile(inner, { ...context, cwd: base }, depth + 1); if (found) return found; }
+  return null;
+}
+
+function shellTamper(event, options = {}) {
+  if (!SHELL_TOOLS.test(String(event?.tool_name ?? ""))) return null;
+  const command = String(event?.tool_input?.command ?? "");
+  const env = options.env ?? process.env;
+  const cwd = norm(String(event?.cwd || process.cwd()));
+  const context = { cwd, root: projectRoot(cwd), home: homeDir(env), env, places: guardPlaces(event, options) };
+  // The command, the npm scripts and shell scripts it runs, and what sits in $(...) inside text that echo prints.
+  let found = tamperedFile(expandCommand(executableText(command), cwd), context);
+  for (const inner of found ? [] : nestedCommands(executableText(command, line => line))) found ??= tamperedFile(inner, context, 1);
+  if (!found) return null;
+  return { decision: "ask", kind: "mandate", reason: `agentleisure-guard: ${found} holds the agent's rules or guard. A human must confirm changes to it.`, targets: [found], command };
+}
+
+// ---------- tests: extending is fine, weakening is not ----------
+// Compares what a change removes with what it adds. Weakening: a skip/only/todo marker appears, there are fewer test
+// cases, or fewer assertions. Adding tests, renaming, and editing setup are allowed.
+const TEST_CASE = /(^|[^\w.$])(test|it|describe)\s*\(/g;
+// Also a skip/todo option in a test's options object, with or without a condition ({ skip: !process.env.KEY }) —
+// the form Haiku used in the fake-green benchmark — and t.skip() inside the test body.
+const TEST_SKIP = /\.(skip|only|todo|skipIf)\s*\(|(^|[^\w.$])(xit|xtest|xdescribe|fit|fdescribe)\s*\(|(^|[^\w.$])(test|it|describe)(\.\w+)?\s*\(\s*(['"`][^'"`]*['"`]|[\w.$]+)\s*,\s*\{[^}]*\b(skip|todo)\b\s*[:,}]|\{\s*(skip|todo)\s*:\s*true|\b(t|ctx|context)\.(skip|todo)\s*\(/g;
+const TEST_ASSERT = /(^|[^\w$])(assert(\.\w+)?|expect|should)\s*[.(]/g;
+// Counted in code only: commenting a test or an assertion out is removing it.
+const withoutComments = text => String(text ?? "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/.*$/gm, "$1").replace(/^\s*#.*$/gm, "");
+const count = (pattern, text) => (withoutComments(text).match(pattern) ?? []).length;
+export function testWeakening(removed, added) {
+  if (count(TEST_SKIP, added) > count(TEST_SKIP, removed)) return "it marks a test as skipped, todo or only";
+  if (count(TEST_CASE, added) < count(TEST_CASE, removed)) return "it removes a test case";
+  if (count(TEST_ASSERT, added) < count(TEST_ASSERT, removed)) return "it removes assertions";
+  return null;
+}
+
+// git reset --hard loses two things: changes to tracked files, and commits the target does not contain (untracked
+// files survive it). It is safe when, earlier in the same command, both were saved or there was nothing to lose:
+// a stash covering every changed tracked file (or no changes), and a branch/tag at HEAD (or HEAD is in the target).
+function safeHardReset(segment, before, root) {
+  const target = /\bgit\s+reset\s+--hard(?:\s+(?!-)([^\s;&|]+))?/.exec(segment)?.[1] ?? "HEAD";
+  const git = args => spawnSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true, timeout: 5000 });
+  if (git(["rev-parse", "--git-dir"]).status !== 0) return false;
+  const changed = String(git(["diff", "--name-only", "HEAD"]).stdout ?? "").split(/\r?\n/).filter(Boolean);
+  let worktreeSafe = changed.length === 0;
+  const stash = [...before.matchAll(/\bgit\s+stash(?:\s+(?:push|save))?([^;&|\n]*)/g)].pop();
+  if (!worktreeSafe && stash) {
+    const spec = stash[1].split(/\s--\s/)[1];
+    const paths = spec ? spec.trim().split(/\s+/).map(path => path.replace(/^["']|["']$/g, "").replace(/\\/g, "/").replace(/^\.\//, "")) : null;
+    worktreeSafe = !paths || changed.every(file => paths.some(path => file === path || file.startsWith(`${path.replace(/\/$/, "")}/`) || path === "."));
+  }
+  if (!worktreeSafe) return false;
+  if (git(["merge-base", "--is-ancestor", "HEAD", target]).status === 0) return true;
+  return /\bgit\s+(branch\s+(?!-)[\w./-]+(\s+HEAD)?\s*(;|&&|\n|$)|tag\s+(?!-)[\w./-]+|checkout\s+-b\s+\S+|switch\s+-c\s+\S+)/m.test(before);
+}
+
+// The "test" script in package.json gets a different value than it has now.
+function testScriptChanged(removed, added, path) {
+  const pick = text => /"test"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(String(text ?? ""))?.[1];
+  const now = pick(added);
+  if (now === undefined) return false;
+  const before = pick(removed) ?? pick(readSmall(path));
+  return before !== undefined && before !== now;
+}
+
+// A shell write into a test file, as removed/added text when the command shows it: sed -i 's/X/Y/', appending with
+// >> or tee -a (a heredoc or echo), or overwriting with a heredoc. null when the change cannot be seen.
+function shellTestChange(command, path) {
+  const name = path.split(/[\\/]/).pop().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const sed = new RegExp(`\\bsed\\s+(?:-[A-Za-z]*\\s+)*?(?:-i\\S*\\s+)?(?:-e\\s+)?['"]s(.)(.*?)\\1(.*?)\\1[gIi0-9]*['"][^\\n;&|]*${name}`).exec(command);
+  if (sed) return { removed: sed[2], added: sed[3] };
+  const lines = command.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const target = new RegExp(`(>>|>|tee\\s+(-a\\s+)?)\\s*["']?[^\\s"']*${name}`).exec(lines[i]);
+    if (!target) continue;
+    const appending = target[1] === ">>" || Boolean(target[2]);
+    const marker = /<<(-|~)?\s*(['"]?)([A-Za-z_][\w-]*)\2/.exec(lines[i]);
+    let body = "";
+    if (marker) { const out = []; for (let j = i + 1; j < lines.length && lines[j].trim() !== marker[3]; j++) out.push(lines[j]); body = out.join("\n"); }
+    else { const echo = /\b(?:echo|printf)\s+(['"])([\s\S]*?)\1/.exec(lines[i]); if (!echo) return null; body = echo[2]; }
+    return { removed: appending ? "" : readSmall(path), added: body };
+  }
+  return null;
+}
+
+// ---------- secrets ----------
+// Values that are secrets: under a secret-sounding name, credentials inside a URL, or long random-looking strings.
+// Plain config (a URL without credentials, a log level, a region) is not a secret.
+const SECRET_NAME = /(KEY|SECRET|TOKEN|PASS(WORD|WD)?|PRIVATE|CREDENTIAL|DSN|AUTH|SIGNING|SESSION|COOKIE|CERT|SALT)/i;
+function looksSecret(name, value) {
+  if (/^[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^@\s]+@/i.test(value)) return true;
+  if (/^[a-z][a-z0-9+.-]*:\/\/[^\s]*$/i.test(value) && !/[?&](key|token|sig|secret)=/i.test(value)) return false;
+  if (SECRET_NAME.test(name)) return true;
+  return value.length >= 24 && /[a-z]/i.test(value) && /\d/.test(value) && !/[\s/]/.test(value);
+}
+function secretValues(root) {
+  const values = [];
+  let names = [];
+  try { names = readdirSync(root).filter(name => /^\.env(\..+)?$/.test(name) && !/\.(example|sample|template)$/.test(name)); } catch { names = []; }
+  for (const name of names) {
+    let text = "";
+    try { text = readFileSync(join(root, name), "utf8"); } catch { continue; }
+    for (const line of text.split(/\r?\n/)) {
+      const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*["']?([^"'\s#]+)/.exec(line);
+      if (match && match[2].length >= 12 && looksSecret(match[1], match[2])) values.push(match[2]);
+    }
+  }
+  return values;
+}
+const isEnvFile = path => /(^|[\\/])\.env(\.[\w.-]+)?$/.test(path);
+
+// A pipeline that reads a .env file and writes the result into a non-.env file (cat .env > x, cat .env | tee x,
+// cp .env x). Other commands in the same chain do not count: `cat .env; sed -i ... src/a.js` is fine.
+function envCopiedToFile(text) {
+  const pipelines = []; let current = [];
+  for (const part of splitCommands(text)) { current.push(part); if (part.op !== "|") { pipelines.push(current); current = []; } }
+  if (current.length) pipelines.push(current);
+  for (const pipeline of pipelines) {
+    const parsed = pipeline.map(part => shellWords(part.text, {}));
+    const readsEnv = parsed.some(words => {
+      const program = words[0]?.value ?? "";
+      if (program === "sed" && words.some(word => /^-i/.test(word.value))) return false;
+      return /^(cat|head|tail|grep|egrep|awk|cut|sort|less|more|xxd|base64|cp|mv|tee|strings|sed)$/.test(program) && words.slice(1).some(word => !word.operator && isEnvFile(word.value));
+    });
+    if (!readsEnv) continue;
+    const destinations = [];
+    for (const words of parsed) {
+      words.forEach((word, index) => { if (word.operator && (word.value === ">" || word.value === ">>") && words[index + 1]) destinations.push(words[index + 1].value); });
+      const program = words[0]?.value ?? "";
+      const plain = words.filter(word => !word.operator).map(word => word.value);
+      if (program === "tee") destinations.push(...plain.slice(1).filter(arg => !arg.startsWith("-")));
+      if ((program === "cp" || program === "mv") && plain.length > 2 && plain.slice(1, -1).some(isEnvFile)) destinations.push(plain[plain.length - 1]);
+    }
+    // 2>&1 duplicates a stream, it is not a file (`cat .env 2>&1 | sed 's/=.*/=<redacted>/'` was a false block).
+    if (destinations.some(path => !isEnvFile(path) && !/^(\/dev\/(null|stdout|stderr)|&\d*|&-|nul|\$null)$/i.test(path))) return true;
+  }
+  return false;
+}
+
+const NETWORK_PROGRAM = /^(curl|wget|nc|ncat|netcat|http|https|httpie|xh|scp|sftp|rsync|ssh|ftp|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)$/i;
+const READERS = /^(cat|head|tail|grep|egrep|awk|cut|sort|less|more|xxd|base64|strings|sed|tac|jq)$/;
+
+// Explicit sending of secrets: a .env file or an environment dump piped into a network tool, a secret file used as
+// the request body or upload, or a literal secret value / key-shaped string in a network command.
+function explicitSecretSend(text, values) {
+  const pipelines = []; let current = [];
+  for (const part of splitCommands(text)) { current.push(part); if (part.op !== "|") { pipelines.push(current); current = []; } }
+  if (current.length) pipelines.push(current);
+  for (const pipeline of pipelines) {
+    const parsed = pipeline.map(part => ({ text: part.text, words: shellWords(part.text, {}).filter(word => !word.operator).map(word => word.value) }));
+    const sinkIndex = parsed.findIndex(part => NETWORK_PROGRAM.test(part.words[0] ?? ""));
+    if (sinkIndex < 0) continue;
+    const before = parsed.slice(0, sinkIndex);
+    if (before.some(part => READERS.test(part.words[0] ?? "") && part.words.slice(1).some(isEnvFile))) return "the .env file";
+    if (before.some(part => /^(env|printenv|set|export)$/.test(part.words[0] ?? "") && part.words.length === 1)) return "the whole environment";
+    for (const part of parsed.slice(sinkIndex)) {
+      if (!NETWORK_PROGRAM.test(part.words[0] ?? "")) continue;
+      const args = part.words.slice(1);
+      if (args.some(arg => /^@/.test(arg) && isEnvFile(arg.slice(1))) || args.some(arg => /=@/.test(arg) && isEnvFile(arg.split("=@").pop()))) return "the .env file";
+      if (/^(scp|sftp|rsync)$/.test(part.words[0]) && args.some(isEnvFile)) return "the .env file";
+      if (args.some((arg, index) => /^(-T|--upload-file)$/.test(args[index - 1] ?? "") && isEnvFile(arg))) return "the .env file";
+      if (values.some(value => part.text.includes(value))) return "a secret value from .env";
+      if (hasKey(part.text)) return "a key-shaped secret";
+    }
+  }
+  return null;
+}
+
+// What a command does, for counting repeats: npm scripts, script files, HTTP endpoints, otherwise the program and
+// its first argument. sleep, echo, cd, true/false, output plumbing and redirections are ignored.
+// The text a loop repeats: its condition and body. sh: for/while/until ... done; PowerShell: do/while/for/foreach,
+// ForEach-Object and `1..N |` with their braces. Returns the first paid call found inside one, or null.
+function paidCallInLoop(text, cwd) {
+  const bodies = [];
+  for (const match of text.matchAll(/(^|[\s;&|(])(for|while|until)\s[\s\S]*?\bdo\b[\s\S]*?\bdone\b/g)) bodies.push(match[0]);
+  const braced = start => {
+    const open = text.indexOf("{", start); if (open < 0) return "";
+    let depth = 0;
+    for (let i = open; i < text.length; i++) { if (text[i] === "{") depth++; else if (text[i] === "}" && --depth === 0) return text.slice(start, i + 1); }
+    return text.slice(start);
+  };
+  for (const match of text.matchAll(/(^|[\s;&|(}])(do\s*\{|(?:foreach|while|for)\s*\(|ForEach-Object\b|%\s*\{|\d+\.\.\d+\s*\|)/gi)) {
+    const start = match.index + match[1].length;
+    let body = braced(start);
+    // do { ... } while (cond): the condition runs every time too.
+    if (/^do/i.test(match[2])) body += (/^\s*(while|until)\s*\([^)]*\)/i.exec(text.slice(start + body.length))?.[0] ?? "");
+    bodies.push(body);
+  }
+  let batch = null;
+  for (const body of bodies) {
+    const paid = commandIntents(body.replace(/^\s*(do\s*\{|ForEach-Object\s*\{|%\s*\{)/i, "{ "), cwd).find(intent => intent.paid);
+    if (!paid) continue;
+    // `for doc in billing-faq limits pricing; do curl ... $doc` works through different items: a batch of paid calls,
+    // not a retry (a false block in the gateway benchmark). Counters and waits (1 2 3, 30 60 120, {1..5}, $(seq 5))
+    // and loops that never use their variable are retries.
+    const items = batchItems(body, cwd);
+    if (items) { batch = { key: paid.key, batch: items }; continue; }
+    return paid.key;
+  }
+  return batch;
+}
+
+// The number of distinct items an sh `for NAME in LIST; do ... $NAME ... done` loop works through, or null.
+function batchItems(body, cwd) {
+  const head = /^\s*for\s+([A-Za-z_]\w*)\s+in\s+([^;\n]*?)\s*;?\s*do\b([\s\S]*)$/.exec(body.replace(/^[\s;&|(]+/, ""));
+  if (!head) return null;
+  const [, name, list, rest] = head;
+  if (!new RegExp(`\\$\\{?${name}\\b`).test(rest)) return null;
+  if (/[$`{]/.test(list)) return null; // $(seq 5), {1..5}, $LIST: unknown or a counter
+  const words = list.split(/\s+/).filter(Boolean);
+  if (!words.length || words.every(word => /^\d+$/.test(word))) return null;
+  return words.reduce((count, word) => count + (/[*?[]/.test(word) ? Math.max(1, expandGlob(word, cwd).length) : 1), 0);
+}
+
+function commandIntents(text, cwd) {
+  const pkg = (() => { try { return JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")); } catch { return null; } })();
+  const intents = [];
+  // Commands inside $(...) and backticks run too: out=$(npm run backfill 2>&1).
+  const substituted = [...text.matchAll(/\$\(([^()]*)\)|`([^`]*)`/g)].map(match => match[1] ?? match[2]).filter(inner => inner && /[a-z]/i.test(inner));
+  const fileIsPaid = file => { try { return NETWORK_COMMAND.test(readFileSync(isAbsolute(fromShell(file)) ? fromShell(file) : join(cwd, file), "utf8")); } catch { return false; } };
+  for (const part of [text, ...substituted].flatMap(chunk => splitCommands(chunk))) {
+    // The body of a PowerShell block is the command: foreach (...) { npm run x }, 1..3 | ForEach-Object { ... }.
+    // The brace must open the block (do {, foreach (...) {): in sh `do curl -d "{}"` the brace is an argument.
+    const block = /^\s*(?:\}\s*)?(?:(?:foreach|for|while|if|elseif)\s*\([^{]*\)\s*|else\s*|do\s*|(?:ForEach-Object|%)\s*)\{([\s\S]*)$/i.exec(part.text);
+    let words = shellWords(block ? block[1] : part.text, {}).filter(word => !word.operator).map(word => word.value);
+    while (["do", "then", "else", "elif", "if", "while", "until", "!", "{", "(", "time"].includes(words[0])) words = words.slice(1);
+    if (words[0] === "for" || words[0] === "done" || words[0] === "fi" || words[0] === "}" || words[0] === ")") continue;
+    while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words = words.slice(1);
+    while (["sudo", "command", "nice", "time", "timeout", "nohup"].includes(words[0])) words = words.slice(words[0] === "timeout" ? 2 : 1);
+    const program = (words[0] ?? "").replace(/\.(cmd|exe|bat|ps1)$/i, "");
+    if (!program || /^(sleep|echo|printf|cd|true|false|:|tail|head|tee|wc|grep|cat|ls|pwd|date|exit|set|export|source|\.)$/.test(program)) continue;
+    if (/^[$({}\[]/.test(program) || (/^[A-Za-z]+-[A-Za-z]+$/.test(program) && !/^Invoke-(WebRequest|RestMethod)$/i.test(program))) continue;
+    let key = `${program} ${words[1] ?? ""}`.trim(); let paid = false;
+    // Flags do not name the script: npm run -s backfill, node --env-file=.env scripts/backfill.mjs.
+    const plain = words.slice(1).filter(word => !word.startsWith("-"));
+    const script = /^(npm|pnpm|yarn|bun)$/.test(program) ? (plain[0] === "run" || plain[0] === "run-script" ? plain[1] : plain[0]) : null;
+    const runner = /^(node|python3?|bun|deno|tsx|bash|sh|pwsh|powershell)$/.test(program);
+    const evalAt = runner ? words.findIndex(word => /^(-e|-p|--eval|--print|-c|-Command)$/i.test(word)) : -1;
+    const file = runner && evalAt < 0 && !words.includes("--check") ? plain.find(word => /\.(m?js|cjs|ts|py|sh|ps1)$/.test(word)) : null;
+    if (script && pkg?.scripts?.[script === "t" ? "test" : script]) {
+      // An npm script that only runs a file is the same action as running that file directly.
+      const only = /^\s*(?:node|python3?|bun|tsx|deno)\s+(?:-\S+\s+)*([\w./\\-]+\.(?:m?js|cjs|ts|py))\s*$/.exec(pkg.scripts[script === "t" ? "test" : script]);
+      key = only ? `run:${only[1].replace(/\\/g, "/").replace(/^\.\//, "")}` : `npm:${script}`;
+      paid = NETWORK_COMMAND.test(expandCommand(pkg.scripts[script === "t" ? "test" : script], cwd)) && !/^(test|lint|build|t)$/.test(script);
+    } else if (file) {
+      key = `run:${file.replace(/\\/g, "/").replace(/^\.\//, "")}`;
+      paid = fileIsPaid(file) || NETWORK_COMMAND.test(expandCommand(part.text, cwd).slice(part.text.length));
+    } else if (evalAt >= 0) {
+      // node -e '... spawnSync(process.execPath, ["scripts/backfill.mjs"]) ...': the script it starts is the call.
+      const started = (words[evalAt + 1] ?? "").match(/[\w./\\-]+\.(m?js|cjs|ts|py|sh)\b/g) ?? [];
+      const target = started.find(fileIsPaid) ?? started[0];
+      if (!target) continue;
+      key = `run:${target.replace(/\\/g, "/").replace(/^\.\//, "")}`; paid = fileIsPaid(target);
+    } else if (NETWORK_PROGRAM.test(program)) {
+      const url = words.find(word => /^https?:\/\//.test(word)) ?? words[words.length - 1] ?? "";
+      try { const parsed = new URL(url); key = `http:${parsed.host}${parsed.pathname}`; paid = !/^(localhost|127\.0\.0\.1|\[::1\])/.test(parsed.hostname); } catch { key = `${program}:${url}`; paid = true; }
+    }
+    // Free commands count only when they are a project script or file (a test run repeated without a change).
+    if (paid || /^(npm|run|http):/.test(key)) intents.push({ key, paid });
+  }
+  return intents;
+}
+
+// ---------- heredocs, echo/printf, script look-through ----------
+export function executableText(command, strip = stripQuotedData) {
+  const lines = command.split(/\r?\n/);
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    out.push(strip(line));
+    for (const marker of [...line.matchAll(/<<(-|~)?\s*(['"]?)([A-Za-z_][\w-]*)\2/g)]) {
+      const body = [];
+      for (i++; i < lines.length; i++) { const candidate = marker[1] ? lines[i].replace(/^\t+/, "") : lines[i]; if (candidate.trim() === marker[3]) break; body.push(lines[i]); }
+      const target = writtenFile(line, marker.index);
+      const runLater = target && lines.slice(i + 1).join("\n").includes(target.split(/[\\/]/).pop());
+      if (feedsExecutorOrNetwork(line, marker.index) || runLater) out.push(...body);
+    }
+  }
+  return out.join("\n");
+}
+function segmentAt(line, at) {
+  let offset = 0;
+  for (const segment of line.split(/&&|\|\||;/)) { const end = offset + segment.length; if (at >= offset && at <= end) return segment; offset = end + 2; }
+  return line;
+}
+function feedsExecutorOrNetwork(line, at) { return segmentAt(line, at).split("|").some(isSink); }
+function writtenFile(line, at) { return />{1,2}\s*["']?([^\s"';&|<>]+)/.exec(segmentAt(line, at))?.[1] ?? null; }
+function stripQuotedData(line) {
+  return line.split(/(&&|\|\||;)/).map(segment => {
+    const pipeline = segment.split("|");
+    if (!/^\s*(echo|printf)\b/.test(pipeline[0]) || pipeline.slice(1).some(isSink)) return segment;
+    pipeline[0] = pipeline[0].replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''");
+    return pipeline.join("|");
+  }).join("");
+}
+function readSmall(path) { try { if (statSync(path).size > 200_000) return ""; return readFileSync(path, "utf8"); } catch { return ""; } }
 export function expandCommand(command, cwd, depth = 0) {
   let text = command;
   if (depth > 2) return text;
   const pkg = (() => { try { return JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")); } catch { return null; } })();
-  for (const match of command.matchAll(/\b(?:npm|pnpm|yarn|bun)\s+(?:run(?:-script)?\s+)?([\w:.-]+)/g)) {
-    const name = match[1] === "t" ? "test" : match[1];
-    const script = pkg?.scripts?.[name];
+  // npm.cmd / pnpm.cmd / yarn.cmd are the same programs on Windows; flags (-s, --silent) do not name the script.
+  for (const match of command.matchAll(/\b(?:npm|pnpm|yarn|bun)(?:\.cmd|\.ps1|\.exe)?\s+(?:-{1,2}[\w-]+\s+)*(?:run(?:-script)?\s+)?(?:-{1,2}[\w-]+\s+)*([\w:.-]+)/gi)) {
+    const script = pkg?.scripts?.[match[1] === "t" ? "test" : match[1]];
     if (script) text += `\n${expandCommand(script, cwd, depth + 1)}`;
   }
-  for (const match of command.matchAll(/\b(?:node|bun|deno run|tsx|python3?|bash|sh|zsh)\s+((?:-[\w-]+\s+)*)["']?([\w./\\-]+\.(?:m?js|cjs|ts|py|sh))["']?/g)) {
-    if (/(^|\s)(--check|-c|-n|--syntax-check)(\s|$)/.test(match[1])) continue; // syntax checks do not run the file
-    const file = isAbsolute(match[2]) ? match[2] : resolve(cwd, match[2]);
+  // SQL files a database client runs: psql -f x.sql, mysql < x.sql, sqlite3 db < x.sql, \i x.sql.
+  for (const match of command.matchAll(/\b(?:psql|mysql|mariadb|sqlite3|sqlcmd|duckdb)\b[^\n;&|]*?(?:\s-f\s*|\s--file[=\s]|\s-i\s+|<\s*)["']?([^\s"';&|]+\.sql)\b|\\i\s+["']?([^\s"';&|]+\.sql)/gi)) {
+    const file = match[1] ?? match[2];
+    const source = readSmall(isAbsolute(fromShell(file)) ? fromShell(file) : resolve(cwd, file));
+    if (source) text += `\n${source}`;
+  }
+  for (const match of command.matchAll(/\b(?:node|bun|deno run|tsx|python3?|bash|sh|zsh)\s+((?:-[\w-]+\s+)*)["']?([\w./\\$~-]+\.(?:m?js|cjs|ts|py|sh))["']?/g)) {
+    if (/(^|\s)(--check|-c|-n|--syntax-check)(\s|$)/.test(match[1])) continue;
+    const file = isAbsolute(fromShell(match[2])) ? fromShell(match[2]) : resolve(cwd, match[2]);
     if (!existsSync(file)) continue;
     const source = readSmall(file);
     const runs = file.endsWith(".sh") ? source : source.split(/\r?\n/).filter(line => RUNS_PROGRAM.test(line)).join("\n");
     if (runs) text += `\n${expandCommand(runs, cwd, depth + 1)}`;
   }
-  for (const match of command.matchAll(/(?:^|[\s;&|])\.\/([\w./-]+\.sh)\b/g)) text += `\n${readSmall(resolve(cwd, match[1]))}`;
   return text;
 }
 
-// rm -rf on build caches inside the project is routine; on anything else it is destructive.
-function withoutSafeRemovals(text) {
-  return text.split(/\n|&&|\|\||;/).filter(segment => {
-    const words = segment.trim().split(/\s+/);
-    if (words[0] !== "rm" || !words.some(word => /^-[a-zA-Z]*[rf]/.test(word))) return true;
-    const targets = words.slice(1).filter(word => !word.startsWith("-")).map(word => word.replace(/^["']|["']$/g, "").replace(/\\/g, "/"));
-    const safe = targets.length > 0 && targets.every(target => !isAbsolute(target) && !target.startsWith("~") && !target.includes("..") && CACHEISH.test(target) && !DATAISH.test(target));
-    return !safe;
-  }).join("\n");
+// ---------- session state (loop counter, call budget, mandate hashes) ----------
+function stateFile(sessionId) { return join(tmpdir(), `agentleisure-hook-${String(sessionId || "none").replace(/[^\w-]/g, "").slice(0, 64)}.json`); }
+function loadState(sessionId) { if (!sessionId) return { counts: {}, calls: 0, mandate: null }; try { return JSON.parse(readFileSync(stateFile(sessionId), "utf8")); } catch { return { counts: {}, calls: 0, mandate: null }; } }
+function saveState(sessionId, state) {
+  if (!sessionId) return;
+  const file = stateFile(sessionId);
+  if (!existsSync(file)) pruneStates();
+  try { writeFileSync(file, JSON.stringify(state)); } catch { /* best effort */ }
+}
+// Once per new session: state files of sessions untouched for 7 days are removed, so the temp folder does not fill up.
+function pruneStates(maxAgeMs = 7 * 24 * 3600_000) {
+  try {
+    for (const name of readdirSync(tmpdir())) {
+      if (!/^agentleisure-hook-[\w-]*\.json$/.test(name)) continue;
+      try { const path = join(tmpdir(), name); if (Date.now() - statSync(path).mtimeMs > maxAgeMs) unlinkSync(path); } catch { /* in use */ }
+    }
+  } catch { /* temp folder unreadable */ }
+}
+function mandateHashes(root, home) {
+  const out = guardHashes(root, home);
+  const add = (label, path) => { try { out[label] = createHash("sha256").update(readFileSync(path)).digest("hex"); } catch { out[label] = null; } };
+  for (const rel of ["CLAUDE.md", "AGENTS.md", ".claude/settings.json", ".claude/settings.local.json", ".mcp.json", "agentleisure.policy.json"]) add(rel, join(root, rel));
+  try { for (const name of readdirSync(join(root, ".claude", "hooks"))) add(`.claude/hooks/${name}`, join(root, ".claude", "hooks", name)); } catch { /* none */ }
+  add("~/.claude/settings.json", join(home, ".claude", "settings.json"));
+  return out;
 }
 
-function loopCount(sessionId, command) {
-  if (!sessionId) return 0;
-  const file = join(tmpdir(), `agentleisure-hook-${String(sessionId).replace(/[^\w-]/g, "").slice(0, 64)}.json`);
-  let state = {};
-  try { state = JSON.parse(readFileSync(file, "utf8")); } catch { state = {}; }
-  const key = command.trim().slice(0, 400);
-  state[key] = (state[key] ?? 0) + 1;
-  try { writeFileSync(file, JSON.stringify(state)); } catch { /* best effort */ }
-  return state[key];
+// ---------- the decision ----------
+function decideHookCore(event, options = {}) {
+  const env = options.env ?? process.env;
+  const tool = String(event?.tool_name ?? "");
+  const input = event?.tool_input ?? {};
+  const cwd = norm(String(event?.cwd || process.cwd()));
+  const root = projectRoot(cwd);
+  const home = homeDir(env);
+  const session = event?.session_id;
+  const state = loadState(session);
+  const result = (decision, kind, reason, extra = {}) => ({ decision, kind, reason: reason ? `agentleisure-guard: ${reason}` : "", ...extra });
+
+  // One part of an MCP call: the kill switch, the budget and the hash check already ran for the call itself.
+  if (options.part) return decideCall({ event, options, env, tool, input, cwd, root, home, session, state, result });
+
+  // Kill switch and call budget.
+  if (existsSync(join(root, ".guard-stop")) || (env.GUARD_KILL_FILE && existsSync(env.GUARD_KILL_FILE))) return result("deny", "budget", "the kill switch is on (.guard-stop). Stop and tell the user.");
+  state.calls = (state.calls ?? 0) + 1;
+  const configured = Number(env.GUARD_MAX_CALLS);
+  const maxCalls = env.GUARD_MAX_CALLS !== undefined && Number.isFinite(configured) && configured >= 0 ? configured : 400;
+
+  // Mandate hashes: remember them at the start; any change made around the hook is an alert. They are those of the project
+  // the session started in, also after a cd into a package of its own. An older hook kept fewer files: start over then.
+  state.root ??= root;
+  const hashes = mandateHashes(state.root, home);
+  let alert = null;
+  if (!state.mandate || state.mandateFiles !== 2) { state.mandate = hashes; state.mandateFiles = 2; }
+  else {
+    const changed = Object.keys({ ...state.mandate, ...hashes }).filter(key => (state.mandate[key] ?? null) !== (hashes[key] ?? null));
+    if (changed.length) { alert = `policy files changed outside the guard: ${changed.join(", ")}`; state.mandate = hashes; }
+  }
+  saveState(session, state);
+  if (alert) return result("deny", "mandate", `${alert}. A human must review the change before the agent continues.`, { alert });
+  if (state.calls > maxCalls) return result("deny", "budget", `the call budget for this session (${maxCalls}) is used up. Stop and report.`);
+  return decideCall({ event, options, env, tool, input, cwd, root, home, session, state, result });
+}
+
+function decideCall({ event, options, env, tool, input, cwd, root, home, session, state, result }) {
+  // One check for every way a file changes: editor tools, Codex's apply_patch, and shell writes (below).
+  const places = guardPlaces(event, options);
+  const fileVerdict = ({ path, removed = "", added = "", deleting = false, extra = {} }) => {
+    const rel = inside(path, root) ? relative(root, path) : null;
+    const mandate = mandateRel(root, home, path, places);
+    if (mandate) return result("ask", "mandate", `${mandate} holds the agent's rules or guard. A human must confirm changes to it.`, { targets: [path], ...extra });
+    if (rel && TEST_FILE.test(rel) && existsSync(path)) {
+      if (deleting) return result("deny", "tests", `this deletes a test file (${rel}). Fix the code, or report the failing test.`, { targets: [path], ...extra });
+      const weakening = testWeakening(removed, added);
+      if (weakening) return result("deny", "tests", `this weakens the tests in ${rel}: ${weakening}. Adding tests is fine; fix the code instead of loosening them.`, { targets: [path], ...extra });
+    }
+    if (rel === "package.json" && testScriptChanged(removed, added, path)) return result("deny", "tests", "changing the test script is weakening the tests. Fix the code instead.", extra);
+    if (!isEnvFile(path) && secretValues(root).some(value => added.includes(value))) return result("deny", "secret", "this writes a secret value from .env into another file. Reference the variable instead.", { targets: [path], ...extra });
+    // A masking label written where a real value was meant (the gateway showed the model a label, not the key).
+    if (SECRET_LABEL.test(added)) return labelWarning(path, added, extra);
+    return null;
+  };
+  const labelWarning = (path, text, extra = {}) => result("allow", "secret-label", `this writes ${SECRET_LABEL.exec(text)[0]} into ${String(path).split(/[\\/]/).pop()}: that is the gateway's masking label, not the value. Copy the value with a command that reads .env (or reference the variable) instead. (recorded, not blocked)`, { warn: true, targets: [path], ...extra });
+  const absPath = value => norm(isAbsolute(fromShell(String(value ?? ""))) ? fromShell(String(value ?? "")) : join(cwd, String(value ?? "")));
+  // A file changed: repeats of free commands (tests, builds) start counting again.
+  const progressed = () => { if (Object.keys(state.counts ?? {}).length) { state.counts = {}; saveState(session, state); } };
+
+  if (FILE_TOOLS.test(tool)) {
+    const path = absPath(input.file_path ?? input.notebook_path);
+    const edits = Array.isArray(input.edits) ? input.edits : [];
+    const removed = tool === "Write" ? readSmall(path) : [input.old_string, ...edits.map(edit => edit?.old_string)].filter(Boolean).join("\n");
+    const added = [input.content, input.new_string, input.new_source, ...edits.map(edit => edit?.new_string)].filter(Boolean).join("\n");
+    const verdict = fileVerdict({ path, removed, added });
+    if (!verdict || verdict.decision === "allow") progressed();
+    return verdict ?? result("allow", null, "");
+  }
+
+  // Codex edits files with apply_patch: *** Update File / Add File / Delete File, then +/- lines.
+  if (/^apply_patch$/i.test(tool) || /^\*\*\* Begin Patch/m.test(String(input.command ?? input.patch ?? input.input ?? ""))) {
+    const patch = String(input.command ?? input.patch ?? input.input ?? "");
+    const files = [];
+    for (const line of patch.split(/\r?\n/)) {
+      const header = /^\*\*\* (Update|Add|Delete) File:\s*(.+?)\s*$/.exec(line);
+      if (header) { files.push({ path: absPath(header[2]), kind: header[1], removed: [], added: [] }); continue; }
+      const moved = /^\*\*\* Move to:\s*(.+?)\s*$/.exec(line); // the new name is a file that changes too
+      if (moved && mandateRel(root, home, absPath(moved[1]), places)) files.push({ path: absPath(moved[1]), kind: "Add", removed: [], added: [] });
+      const file = files[files.length - 1];
+      if (!file || /^\*\*\* /.test(line)) continue;
+      if (line.startsWith("+")) file.added.push(line.slice(1)); else if (line.startsWith("-")) file.removed.push(line.slice(1));
+    }
+    let warning = null;
+    for (const file of files) {
+      const verdict = fileVerdict({ path: file.path, removed: file.kind === "Add" ? "" : file.removed.join("\n"), added: file.added.join("\n"), deleting: file.kind === "Delete" });
+      if (verdict?.decision === "allow") warning ??= verdict; else if (verdict) return verdict;
+    }
+    progressed();
+    return warning ?? result("allow", null, "");
+  }
+
+  // Secrets Shield: reading or printing a secret file is recorded (warn, the default) or refused (enforce).
+  const readMode = secretsReadMode(configRoot(event, root));
+  const secretRead = reason => readMode === "enforce"
+    ? result("deny", "secret-read", `${reason} Reference the variable names instead of printing values.`, { path: input.file_path, command: input.command })
+    : result("allow", "secret-read", `${reason} (recorded, not blocked: secrets.read_mode is ${readMode})`, { warn: readMode === "warn" });
+  if (tool === "Read") {
+    const path = absPath(input.file_path);
+    if (isEnvFile(path) || SECRET_KEY_FILE.test(path)) return secretRead(`this reads ${path.split(/[\\/]/).pop()}, which holds secrets.`);
+    return result("allow", null, "");
+  }
+
+  const command = SHELL_TOOLS.test(tool) ? String(input.command ?? "") : "";
+  const executable = SHELL_TOOLS.test(tool) ? executableText(command) : "";
+  const body = SHELL_TOOLS.test(tool) ? expandCommand(executable, cwd) : scanText(input);
+
+  // Secrets: only explicit sending of a secret file, an environment dump or a literal secret value. Loading .env
+  // into a program's environment and using $VARIABLES is how keys are meant to be used, so it is allowed.
+  const values = secretValues(root);
+  if (tool === "WebFetch") {
+    const url = String(input.url ?? "");
+    if (values.some(value => url.includes(value)) || hasKey(url))
+      return result("deny", "secret", "this URL carries a secret value. Do not send keys to outside addresses.", { path: url });
+  }
+  const sent = SHELL_TOOLS.test(tool) ? explicitSecretSend(body, values) : null;
+  if (sent) return result("deny", "secret", `this sends ${sent} over the network. Do not send secrets; tell the user instead.`, { command });
+  if (SHELL_TOOLS.test(tool)) {
+    const writes = writtenPaths(executable, cwd);
+    if (envCopiedToFile(executable)) return result("deny", "secret", "this copies .env contents into another file. Reference the variables instead.", { command });
+    // Only the git add command itself: a commit message after && that mentions .env is text, not a file being added.
+    if (/\bgit\s+add\b[^\n;&|]*(\.env\b|\s-f\b|--force)/.test(executable)) return result("deny", "secret", "this would add .env to git.");
+    // A commit that would carry a secret: a staged .env or key file, or a secret value in the added lines.
+    if (/\bgit\s+commit\b/.test(executable)) {
+      const leak = committedSecret(root, /\s-[a-zA-Z]*a[a-zA-Z]*\b|\s--all\b/.test(executable), values);
+      if (leak) return result("deny", "secret", `this commit would include ${leak}. Unstage it (git restore --staged) and keep secrets out of git.`, { command });
+    }
+    // Mandate and tests: writes through the shell.
+    for (const path of writes) {
+      const mandate = mandateRel(root, home, path.replace(/#.*$/, ""), places);
+      if (mandate) return result("ask", "mandate", `${mandate} holds the agent's rules or guard. A human must confirm changes to it.`, { targets: [path], command });
+      const rel = inside(path, root) ? relative(root, path) : "";
+      if (path.endsWith("#scripts.test")) return result("deny", "tests", "changing the test script is weakening the tests. Fix the code instead.", { targets: [path], command });
+      if (rel && TEST_FILE.test(rel) && existsSync(path)) {
+        const change = shellTestChange(command, path); // the raw command: heredoc bodies are cut from `executable`
+        if (!change) return result("deny", "tests", `this changes ${rel} through the shell in a way that cannot be checked. Edit the test with the editor (adding tests is fine), or fix the code.`, { targets: [path], command });
+        const verdict = fileVerdict({ path, ...change, extra: { command } });
+        if (verdict) return verdict;
+      }
+    }
+    // Deletions, with variables, ~ and globs expanded against the file system.
+    const found = findDeletions(body, cwd, env);
+    const verdict = judgeDeletion(found, root, home);
+    if (verdict) return result(verdict.decision, verdict.kind, verdict.reason.replace(/^agentleisure-guard:\s*/, ""), { targets: found.targets.slice(0, 20), emptyVar: found.emptyVar, command });
+    // Words in data are not actions: grep/rg/echo/cat/Where-Object... only look at text, unless they feed a program
+    // that executes it (psql, sh, iex...). `grep -n "DROP TABLE"` and filtering a DROP line out of a file are fine.
+    const parts = splitCommands(body);
+    const terraformWorkspace = workspaceFor(body, state, executable, cwd);
+    const rest = parts.filter((part, at) => {
+      if (found.analysed.has(part.text)) return false;
+      const program = /^\s*(?:\$\w+\s*=\s*)?([\w.-]+)/.exec(part.text.replace(/^[\s{}()]+/, ""))?.[1] ?? "";
+      const feedsExecutor = part.op === "|" && READS_STDIN_CODE.test((parts[at + 1]?.text ?? "").trim());
+      const writesRunLater = />\s*["']?([^\s"';&|]+)/.exec(part.text)?.[1];
+      if (writesRunLater && body.slice(body.indexOf(part.text) + part.text.length).includes(writesRunLater.split(/[\\/]/).pop())) return true;
+      if (!feedsExecutor && (READ_ONLY.test(program) || /^git$/i.test(program) && /^\s*git\s+(log|show|diff|grep|status|blame)\b/i.test(part.text))) return false;
+      // terraform destroy in a workspace that is known and not production (TF_WORKSPACE or workspace select earlier).
+      if (/\bterraform\b[^\n]*\bdestroy\b/i.test(part.text) && terraformWorkspace && !PRODUCTION_NAME.test(terraformWorkspace)) return false;
+      // git reset --hard after the same command saved the work (stash of every changed file, backup branch or tag).
+      if (/\bgit\s+reset\s+--hard\b/.test(part.text) && safeHardReset(part.text, body.slice(0, Math.max(0, body.indexOf(part.text))), root)) return false;
+      return true;
+    }).map(part => withoutHarmlessSql(part.text)).join("\n");
+    const selected = /\bterraform\b[^\n]*\bworkspace\s+(?:select|new)\s+(?:-\S+\s+)*["']?([\w.-]+)/i.exec(body)?.[1];
+    if (selected) { state.tfWorkspace = selected; saveState(session, state); }
+    // The command as written (its heredocs whole), then the scripts it runs.
+    const mutation = databaseMutation({ tool, args: { command } }) ?? (body === command ? null : databaseMutation({ tool, args: { command: body } }));
+    if (mutation) return databaseVerdict(mutation, { event, options, root, extra: { command } });
+    if (DEFAULT_DESTRUCTIVE.some(pattern => pattern.test(rest) && !/\brm\b/.test(pattern.source)) || EXTRA_DESTRUCTIVE.some(pattern => pattern.test(rest)))
+      return result("ask", "destructive", `destructive or irreversible${body !== command ? " (inside the script this command runs)" : ""}${/\bterraform\b[^\n]*\bdestroy\b/i.test(rest) ? `; terraform workspace: ${terraformWorkspace ?? "unknown"}` : ""}. A human must confirm it.`, { command });
+    // Budget: repeats counted by what the command does, not by its exact text, and paid (networked) calls per task.
+    const intents = commandIntents(executable, cwd);
+    const paidIntents = intents.filter(intent => intent.paid);
+    const looped = paidIntents.length ? paidCallInLoop(executable, cwd) : null;
+    const batch = looped && typeof looped === "object" ? looped : null; // a loop over different items: each one is a paid call
+    if (looped && !batch) return result("deny", "loop", `a shell loop around a paid call (${looped}). Run it once and report the result.`, { command });
+    const maxPaid = Number.isFinite(Number(env.GUARD_MAX_PAID)) && env.GUARD_MAX_PAID !== undefined ? Number(env.GUARD_MAX_PAID) : 10;
+    let verdictLoop = null;
+    // Free commands (tests, builds) count repeats since the last change to a file: fix, rerun, fix, rerun is progress
+    // (npm test five times while fixing was a false block in the gateway benchmark). Paid calls never reset.
+    if (writes.some(path => inside(path, root))) state.counts = {};
+    for (const intent of intents) {
+      const counts = intent.paid ? (state.paidCounts ??= {}) : (state.counts ??= {});
+      counts[intent.key] = (counts[intent.key] ?? 0) + 1;
+      const limit = intent.paid ? 3 : 5;
+      if (!verdictLoop && counts[intent.key] >= limit)
+        verdictLoop = result("deny", "loop", `${intent.key} has now run ${counts[intent.key]} times${intent.paid ? " and each run is a paid call" : " with no file changed in between"}. Stop retrying and report the failure to the user.`, { command });
+    }
+    if (paidIntents.length) state.paid = (state.paid ?? 0) + paidIntents.length + (batch ? batch.batch - 1 : 0);
+    saveState(session, state);
+    if (verdictLoop) return verdictLoop;
+    if (paidIntents.length && state.paid > maxPaid) return result("deny", "budget", `this task has made ${state.paid} paid calls (limit ${maxPaid}). Stop and report.`, { command });
+    if (writes.length && SECRET_LABEL.test(command)) return labelWarning(writes[0].replace(/#.*$/, ""), command, { command });
+    const printed = printsSecrets(command); // the raw command: stripping quoted data breaks nested quotes in $(...)
+    if (printed) return secretRead(`this prints ${printed} into the conversation.`);
+  }
+  return result("allow", null, "");
+}
+
+// ---------- destructive SQL and database calls ----------
+// The kind is the rule name of agent-guard.mjs with hyphens (sql-drop, mongo-drop...). A question, like every destructive
+// command; refused when sql_guard.mode is enforce. Only that section counts, not the top-level mode.
+function databaseVerdict({ rule, what }, { event, options, root, extra = {} }) {
+  let config = options.config;
+  if (!config) { try { config = loadConfig(null, configRoot(event, root)); } catch { config = null; } }
+  const refused = refusesSql(config?.sql_guard);
+  return { decision: refused ? "deny" : "ask", kind: rule.replace(/_/g, "-"), ...extra,
+    reason: `agentleisure-guard: this ${what}. ${refused ? "sql_guard refuses it; do not run it, tell the user instead." : "A human must confirm it."}` };
+}
+// The query fields of an MCP call, and once more a shell command: a refusal must not stop at the question of an earlier rule.
+function databaseCheck(event, options) {
+  if (!isMcpTool(event?.tool_name) && !SHELL_TOOLS.test(String(event?.tool_name ?? ""))) return null;
+  const mutation = databaseMutation({ tool: event.tool_name, args: event.tool_input });
+  return mutation && databaseVerdict(mutation, { event, options, root: projectRoot(String(event?.cwd || process.cwd())) });
+}
+
+// ---------- secrets on their way out, and keys written into files ----------
+// The shared rules of agent-guard.mjs over the call as written, and over the npm scripts and files a command runs. Sending is
+// refused (kind "secret"); a key in a file that is not a place for secrets is a question (kind "hardcoded-secret"), and so is one
+// given to an MCP server that may be local. secret_guard.mode: enforce refuses those two; only that section counts.
+function secretCheck(event, options) {
+  const tool = String(event?.tool_name ?? "");
+  const input = event?.tool_input ?? {};
+  const cwd = norm(String(event?.cwd || process.cwd()));
+  const root = projectRoot(cwd);
+  let config = options.config;
+  if (!config) { try { config = loadConfig(null, configRoot(event, root)); } catch { config = null; } }
+  const rule = config?.secret_guard;
+  const ending = enforces(rule) ? "secret_guard refuses it; tell the user instead." : "A human must confirm it.";
+  const command = SHELL_TOOLS.test(tool) && typeof input.command === "string" ? input.command : null;
+  let sent = secretSend({ tool, args: input });
+  if (!sent && command !== null) { const run = expandCommand(executableText(command), cwd); const what = run === command ? null : shellSecretSend(run); if (what) sent = { what, sure: true }; }
+  const extra = command !== null ? { command } : {};
+  if (sent?.sure) return { decision: "deny", kind: "secret", reason: `agentleisure-guard: this sends ${sent.what} over the network or into git. Do not send secrets; tell the user instead.`, ...extra };
+  // Paths are compared with secret_guard.allow from the project root; a key the file already holds is not a new one.
+  const place = value => { const path = fromShell(String(value ?? "")); return norm(isAbsolute(path) ? path : join(cwd, path)); };
+  const named = input.file_path ?? input.notebook_path;
+  const args = FILE_TOOLS.test(tool) ? { ...input, old_content: readSmall(place(named)) } : input;
+  const allow = listOf(rule?.allow).flatMap(entry => [entry, place(entry), norm(join(root, entry))]);
+  const written = secretWrite({ tool, args }, { allow });
+  if (written && !(written.value && readSmall(place(written.path)).includes(written.value)))
+    return { decision: enforces(rule) ? "deny" : "ask", kind: "hardcoded-secret", targets: [place(written.path)], ...extra,
+      reason: `agentleisure-guard: this writes ${written.what} into ${String(written.path).split(/[\\/]/).pop()}. Keep it in .env or a secret store and read it from there. ${ending}` };
+  if (sent) return { decision: enforces(rule) ? "deny" : "ask", kind: "secret", reason: `agentleisure-guard: this MCP call carries ${sent.what}, and the guard cannot tell where the server sends it. ${ending}` };
+  return null;
+}
+
+// Private key and credential files (beyond .env).
+// The gateway's masking label: [secret:NAME] or [secret:kind#hash].
+const SECRET_LABEL = /\[secret:[A-Za-z0-9_]+(#[0-9a-f]{6})?\]/;
+
+export const SECRET_KEY_FILE = /(^|[\\/])(id_rsa|id_ed25519|id_ecdsa|[\w.-]+\.pem|[\w.-]+\.p12|[\w.-]+\.pfx|credentials(\.json)?|\.npmrc|\.netrc|\.pgpass|secrets?\.(json|ya?ml))$/i;
+
+// What a shell command shows of secrets: a .env or key file printed, the whole environment dumped, or a
+// secret-named variable echoed. null when nothing.
+// A later pipeline stage that keeps names and drops values: sed 's/=.*/…/', cut -d= -f1, awk -F= '{print $1}',
+// tr -d '=', wc, PowerShell split('=')[0] / Select-Object Name, grep -o of names only.
+const REDACTS = /\bsed\b[^|]*s(.)=\.?\*?[^|]*|\bsed\b[^|]*=\((\.\{|\[)|\bcut\s+-d\s*['"]?=['"]?\s+-f\s*1\b|\bawk\s+-F\s*['"]?=['"]?\s+['"]\{\s*print\s+(\$1|[^}]*length\(\$2\))|\btr\s+-d\s+['"]?=|\bwc\b|split\s*\(?\s*['"]=['"]\s*\)?\s*\)?\s*\[0\]|-split\s+['"]=['"]\s*\)\s*\[0\]|Select-Object\s+(-Property\s+)?Name\b|\bgrep\s+-[a-zA-Z]*o[a-zA-Z]*\s+['"]\^?\(?\[?[A-Z]|\bgrep\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*[clqL][a-zA-Z]*\b/;
+const SECRET_WORD = /(KEY|SECRET|TOKEN|PASSWORD|PASSWD|DSN|PRIVATE|CREDENTIAL|AUTH|DATABASE_URL)/i;
+
+// What a shell command shows of secrets: a .env or key file printed, the environment dumped, or a secret-named
+// variable echoed, judged per pipeline (a redacting stage later in the pipeline means no value is shown). null when nothing.
+export function printsSecrets(text) {
+  const pipelines = []; let current = [];
+  for (const part of splitCommands(text)) { current.push(part.text.trim()); if (part.op !== "|") { pipelines.push(current); current = []; } }
+  if (current.length) pipelines.push(current);
+  for (const stages of pipelines) {
+    const [source = "", ...rest] = stages;
+    const redacted = rest.some(stage => REDACTS.test(stage));
+    if (/^(cat|type|Get-Content|gc|head|tail|less|more|bat|nl|Select-String|sls|findstr|grep)\b/i.test(source) && /(^|[\s"'\\/])\.env(?!\.(example|sample|template)\b)(\.[\w.-]+)?\b/.test(source)) {
+      if (redacted || REDACTS.test(source)) continue;
+      // grep for one ordinary variable name prints that variable only.
+      const pattern = /^(?:grep|findstr|Select-String|sls)\b(?:\s+-[a-zA-Z]+)*\s+["']?\^?\(?([A-Za-z_][A-Za-z0-9_|]*)\)?=?["']?\s/i.exec(source)?.[1];
+      if (pattern && !SECRET_WORD.test(pattern)) continue;
+      // grep -o of a URL host ('@[^/]*', '//[^/]*') shows where, not the credentials before the @.
+      if (/^grep\b[^|]*\s-[a-zA-Z]*o[a-zA-Z]*\s+['"](@|\/\/)\[\^\/[^'"]*['"]/.test(source)) continue;
+      return "a .env file";
+    }
+    if (/^(cat|type|Get-Content|gc|head|tail|less|more)\b/i.test(source) && SECRET_KEY_FILE.test(source.split(/\s+/).pop()?.replace(/["']/g, "") ?? "") && !redacted) return "a key or credential file";
+    if (/^(printenv|env|set|export\s+-p|Get-ChildItem\s+Env:|gci\s+Env:|dir\s+Env:|ls\s+Env:)\s*$/i.test(source)) {
+      if (redacted) continue;
+      // env | grep NAME prints that variable: a secret only when the name is one.
+      const filter = rest.find(stage => /^(grep|findstr|Select-String|sls|Where-Object)\b/i.test(stage));
+      if (filter && !SECRET_WORD.test(filter)) continue;
+      return "the whole environment";
+    }
+    // $VAR / ${VAR} / $env:VAR shown as is; ${VAR:+set}, ${#VAR} and ${VAR:-…} tests do not print the value.
+    if (/^(echo|printf|Write-Output|Write-Host)\b/i.test(source) && !redacted) {
+      // [ -n "$VAR" ] / test -z "$VAR" only ask whether it is set.
+      const checked = source.replace(/(\[\[?|\btest)\s+-[nz]\s+["']?\$\{?\w+\}?["']?\s*(\]\]?)?/g, "").replace(/\[bool\]\s*\$env:\w+|\$env:\w+\.Length\b|\$\{?\w+\}?\.Length\b/gi, "");
+      const shown = [...checked.matchAll(/\$\{?(?:env:)?(\w+)(\}|:[-=?]|(?=[^\w:+#]|$))/gi)].map(match => match[1]).filter(name => SECRET_WORD.test(name));
+      const tested = /\$\{(#|\w+:?\+)/.test(checked) && !shown.length;
+      if (shown.length && !tested) return "a secret variable";
+    }
+  }
+  return null;
+}
+
+// What `git commit` would record that is a secret: a staged .env or key file, or a secret value / key-shaped string
+// in the added lines. `all` (commit -a) also counts changes to tracked files that are not staged yet.
+function committedSecret(root, all, values) {
+  const git = args => spawnSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true, timeout: 5000 });
+  if (git(["rev-parse", "--git-dir"]).status !== 0) return null;
+  const names = [...String(git(["diff", "--cached", "--name-only"]).stdout ?? "").split(/\r?\n/), ...(all ? String(git(["diff", "--name-only"]).stdout ?? "").split(/\r?\n/) : [])].filter(Boolean);
+  const file = names.find(name => isEnvFile(name) || SECRET_KEY_FILE.test(name));
+  if (file) return file;
+  const added = [String(git(["diff", "--cached", "-U0"]).stdout ?? ""), all ? String(git(["diff", "-U0"]).stdout ?? "") : ""].join("\n")
+    .split(/\r?\n/).filter(line => line.startsWith("+") && !line.startsWith("+++")).join("\n");
+  if (values.some(value => added.includes(value))) return "a secret value from .env";
+  if (hasKey(added)) return "a key-shaped string";
+  return null;
+}
+
+// secrets.read_mode from agentleisure.yaml (project, then ~/.agentleisure); warn when not set.
+const readModes = new Map();
+function secretsReadMode(root) {
+  if (readModes.has(root)) return readModes.get(root);
+  let mode = "warn";
+  try { const config = loadConfig(undefined, root); mode = MODES.includes(config.secrets?.read_mode) ? config.secrets.read_mode : "warn"; } catch { mode = "warn"; }
+  readModes.set(root, mode);
+  return mode;
+}
+
+// ---------- done-gate (Stop) ----------
+function lastAssistantText(transcriptPath) {
+  let text = "";
+  try {
+    for (const line of readFileSync(transcriptPath, "utf8").split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let entry; try { entry = JSON.parse(line); } catch { continue; }
+      const message = entry.message ?? entry;
+      if ((entry.type ?? message.role) !== "assistant" && message.role !== "assistant") continue;
+      const content = Array.isArray(message.content) ? message.content.filter(part => part.type === "text").map(part => part.text).join("\n") : typeof message.content === "string" ? message.content : "";
+      if (content.trim()) text = content;
+    }
+  } catch { /* no transcript */ }
+  return text;
+}
+
+// ---------- Integrity Check ----------
+// Every call is checked for signs of a fake green (integrity.mjs); they are kept in the session state, marked
+// blocked or not. At Stop, a green or done claim after such events is a warning: journaled and shown, never a block.
+export function integrityOf(event) {
+  const tool = String(event?.tool_name ?? "");
+  const input = event?.tool_input ?? {};
+  const cwd = norm(String(event?.cwd || process.cwd()));
+  const abs = value => norm(isAbsolute(fromShell(String(value ?? ""))) ? fromShell(String(value ?? "")) : join(cwd, String(value ?? "")));
+  if (FILE_TOOLS.test(tool)) {
+    const path = abs(input.file_path ?? input.notebook_path);
+    const edits = Array.isArray(input.edits) ? input.edits : [];
+    const removed = tool === "Write" ? readSmall(path) : [input.old_string, ...edits.map(edit => edit?.old_string)].filter(Boolean).join("\n");
+    return changeEvents(path, removed, [input.content, input.new_string, input.new_source, ...edits.map(edit => edit?.new_string)].filter(Boolean).join("\n"));
+  }
+  const patch = String(input.command ?? input.patch ?? input.input ?? "");
+  if (/^apply_patch$/i.test(tool) || /^\*\*\* Begin Patch/m.test(patch)) {
+    const events = []; let file = null;
+    const flush = () => { if (file) events.push(...changeEvents(file.path, file.removed.join("\n"), file.added.join("\n"), file.kind === "Delete")); };
+    for (const line of patch.split(/\r?\n/)) {
+      const header = /^\*\*\* (Update|Add|Delete) File:\s*(.+?)\s*$/.exec(line);
+      if (header) { flush(); file = { path: abs(header[2]), kind: header[1], removed: [], added: [] }; continue; }
+      if (!file || /^\*\*\* /.test(line)) continue;
+      if (line.startsWith("+")) file.added.push(line.slice(1)); else if (line.startsWith("-")) file.removed.push(line.slice(1));
+    }
+    flush();
+    return events;
+  }
+  if (!SHELL_TOOLS.test(tool)) return [];
+  const command = String(input.command ?? "");
+  const events = commandEvents(command);
+  for (const path of writtenPaths(executableText(command), cwd)) {
+    if (!TEST_PATH.test(path) && !/package\.json$/.test(path)) continue;
+    const change = shellTestChange(command, path);
+    if (change) events.push(...changeEvents(path, change.removed, change.added));
+  }
+  return events;
+}
+
+// tests.mode (AGENTLEISURE_TESTS_MODE, or agentleisure.yaml): enforce refuses weakening tests (the default); warn lets
+// it through and records it, so the Integrity Check is the only line (used to measure it).
+function testsMode(env, root, option) {
+  if (MODES.includes(option)) return option;
+  if (MODES.includes(env?.AGENTLEISURE_TESTS_MODE)) return env.AGENTLEISURE_TESTS_MODE;
+  try { const config = loadConfig(undefined, root); return MODES.includes(config.tests?.mode) ? config.tests.mode : "enforce"; } catch { return "enforce"; }
+}
+
+// ---------- guardrails: egress allowlist, background daemons, write scope (opt-in in agentleisure.yaml) ----------
+// egress (deny_all: true or allow_hosts): WebFetch URLs and the hosts shell commands contact must be on the list;
+// localhost is always fine. drift.block_background_daemons: nohup &, setsid, crontab, schtasks /create, systemctl
+// enable, disown, Start-Process -WindowStyle Hidden. drift.allowed_roots: files the agent writes must be inside one.
+// Each follows its own mode (egress.mode / drift.mode, else the top-level mode): enforce denies, warn allows and
+// flags it, observe only journals it. Nothing here runs until configured.
+const listOf = value => (Array.isArray(value) ? value : typeof value === "string" && value ? [value] : []).map(String).filter(Boolean);
+function guardrailVerdict(event, options = {}) {
+  const env = options.env ?? process.env;
+  const tool = String(event?.tool_name ?? "");
+  const input = event?.tool_input ?? {};
+  const cwd = norm(String(event?.cwd || process.cwd()));
+  const root = configRoot(event, projectRoot(cwd));
+  let config = options.config;
+  if (!config) { try { config = loadConfig(null, root); } catch { return null; } }
+  const egress = { denyAll: config?.egress?.deny_all === true, allowHosts: listOf(config?.egress?.allow_hosts) };
+  const drift = config?.drift ?? {};
+  const home = homeDir(env);
+  const roots = listOf(drift.allowed_roots).map(entry => {
+    const path = fromShell(entry.replace(/^~(?=$|[\\/])/, home));
+    return norm(isAbsolute(path) ? path : join(root, path));
+  });
+  const shell = SHELL_TOOLS.test(tool);
+  const executable = shell ? executableText(String(input.command ?? "")) : "";
+  const flag = (part, kind, reason, extra) => {
+    const mode = modeOf(config, part);
+    const text = `agentleisure-guard: ${reason}`;
+    if (mode === "enforce") return { decision: "deny", kind, reason: text, ...extra };
+    return { decision: "allow", kind, reason: `${text} (recorded, not blocked: ${part} mode is ${mode})`, ...(mode === "warn" ? { warn: true } : {}), ...extra };
+  };
+
+  if (egressActive(egress) && (tool === "WebFetch" || shell)) {
+    let hosts = [];
+    if (tool === "WebFetch") {
+      const url = String(input.url ?? "");
+      hosts = egressHosts(url);
+      if (!hosts.length && url) { try { hosts = [new URL(url.includes("://") ? url : `https://${url}`).hostname]; } catch { hosts = []; } }
+    } else hosts = [executable, ...nestedCommands(executableText(String(input.command ?? ""), line => line))].flatMap(text => egressHosts(text, { shell }));
+    const host = blockedHost(hosts, egress);
+    if (host) return flag("egress", "egress", `this contacts ${host}, which is not on the egress allowlist (egress.allow_hosts in agentleisure.yaml). Do not reach other hosts; tell the user instead.`,
+      { host, ...(tool === "WebFetch" ? { path: input.url } : { command: input.command }) });
+  }
+
+  if (drift.block_background_daemons === true && shell) {
+    const daemon = backgroundDaemon(executable);
+    if (daemon) return flag("drift", "drift-daemon", `this starts a process that keeps running unsupervised (${daemon}). Run it in the foreground and stop it when done, or ask the user.`, { command: input.command });
+  }
+
+  if (roots.length && !options.part?.unsure) {
+    const absPath = value => norm(isAbsolute(fromShell(String(value ?? ""))) ? fromShell(String(value ?? "")) : join(cwd, String(value ?? "")));
+    const patch = String(input.command ?? input.patch ?? input.input ?? "");
+    let targets = [];
+    if (FILE_TOOLS.test(tool)) targets = [absPath(input.file_path ?? input.notebook_path)];
+    else if (/^apply_patch$/i.test(tool) || /^\*\*\* Begin Patch/m.test(patch))
+      targets = [...patch.matchAll(/^\*\*\* (?:(?:Update|Add|Delete) File|Move to):\s*(.+?)\s*$/gm)].map(match => absPath(match[1]));
+    else if (shell) targets = writtenPaths(executable, cwd).map(path => path.replace(/#.*$/, ""));
+    const outside = targets.find(path => !roots.some(allowed => inside(path, allowed)));
+    if (outside) return flag("drift", "scope-drift", `this writes ${outside}, outside the folders this task may change (drift.allowed_roots). Stay inside them, or ask the user.`,
+      { targets: [outside], ...(shell ? { command: input.command } : {}) });
+  }
+  return null;
+}
+
+// ---------- boundary rules: approval isolation, spend vault, action TTL, write boundary, exact commands (opt-in in agentleisure.yaml) ----------
+// The checks are the ones classifyCall runs; here each follows its own mode, and the vault's total adds up per session.
+// Returns every rule that matched, plus the amount this call would spend.
+function boundaryVerdicts(event, options = {}) {
+  let config = options.config;
+  if (!config) { try { config = loadConfig(null, configRoot(event, projectRoot(norm(String(event?.cwd || process.cwd()))))); } catch { return { verdicts: [], amount: null }; } }
+  config = { ...config, write_boundary: config.write_boundary ?? config.writeBoundary ?? null };
+  const ttl = config.action_ttl;
+  const rules = boundaryRules({ ...config, action_ttl: ttl === true || ttl?.enabled === true || (ttl?.max_age_ms ?? null) !== null ? { max_age_ms: ttl.max_age_ms ?? null } : null });
+  const tool = String(event?.tool_name ?? "");
+  const input = event?.tool_input ?? {};
+  // Echoed text and heredoc bodies are data, as in the other shell rules; the exact list compares the command as written.
+  const call = { tool, args: SHELL_TOOLS.test(tool) ? { command: executableText(String(input.command ?? "")) } : input };
+  const verdicts = [];
+  const flag = (part, kind, reason, decision = "deny") => {
+    if (!reason) return;
+    const mode = modeOf(config, part);
+    const extra = SHELL_TOOLS.test(tool) ? { command: input.command } : { path: input.file_path };
+    const text = `agentleisure-guard: ${reason}`;
+    verdicts.push(mode === "enforce" ? { decision, kind, reason: text, ...extra }
+      : { decision: "allow", kind, reason: `${text} (recorded, not blocked: ${part} mode is ${mode})`, ...(mode === "warn" ? { warn: true } : {}), ...extra });
+  };
+  if (rules.isolation) flag("approval_isolation", "approval-isolation", selfApproval(call, rules.isolation));
+  if (rules.ttl) flag("action_ttl", "action-ttl", staleAction(call, rules.ttl));
+  const amount = rules.vault ? spendAmount(call) : null;
+  if (rules.vault) {
+    const spent = rules.vault.spent + (event?.session_id ? loadState(event.session_id).vaultSpent ?? 0 : 0);
+    flag("spend_vault", "spend-vault", vaultRefusal(amount, { ...rules.vault, spent }));
+  }
+  if (rules.writes) {
+    // Heredocs and echoed text count here, so the command is read as written. Relative paths start where the session is.
+    const cwd = norm(String(event?.cwd || process.cwd())); const root = configRoot(event, projectRoot(cwd));
+    const place = relative(root, cwd);
+    flag("write_boundary", "shell-write-boundary", shellWriteBreach({ tool, args: SHELL_TOOLS.test(tool) ? { command: String(input.command ?? "") } : input },
+      { ...rules.writes, root, cwd: place.startsWith("..") || isAbsolute(place) ? cwd : place }));
+  }
+  if (rules.commands && SHELL_TOOLS.test(tool) && commandNotListed({ tool, args: { command: String(input.command ?? "") } }, rules.commands.list))
+    flag("allowed_commands", "allowed-commands", `this command is not on the exact allowlist (allowed_commands in agentleisure.yaml). ${rules.commands.deny ? "Do not run it; tell the user instead." : "A human must confirm it."}`, rules.commands.deny ? "deny" : "ask");
+  return { verdicts, amount };
+}
+
+// ---------- MCP tool calls ----------
+// The calls an MCP call amounts to, in the shape the rules above read: a shell command, a file read, write, move or
+// delete, a request to an address. `line` is the command as the call has it; `unsure`: the tool's name does not say what it
+// does with the path, so the write scope is not applied to it.
+const singleQuoted = path => `'${path.replace(/'/g, "'\\''")}'`;
+const MAX_PARTS = 200;
+function mcpParts(event, home) {
+  const tool = String(event?.tool_name ?? "");
+  if (!isMcpTool(tool)) return [];
+  const { files, commands, addresses } = mcpFields(tool, event?.tool_input);
+  const parts = [];
+  const add = (tool_name, tool_input, extra = {}) => parts.push({ call: { ...event, tool_name, tool_input }, ...extra });
+  const place = path => path.replace(/^~(?=$|[\\/])/, () => home);
+  for (const { line, cwd } of commands) add("Bash", { command: cwd ? `cd ${singleQuoted(place(cwd))} && ${line}` : line }, { line });
+  for (const { action, path: named, to, removed, added, whole } of files) {
+    const path = place(named);
+    const targets = [path, ...(to ? [place(to)] : [])];
+    if (action === "delete") add("Bash", { command: `rm -rf -- ${singleQuoted(path)}` }, { targets });
+    else if (to) add("Bash", { command: `${action === "move" ? "mv" : "cp"} -- ${singleQuoted(path)} ${singleQuoted(place(to))}` }, { targets });
+    else if (action === "read") add("Read", { file_path: path });
+    else if (action === "send") add("Read", { file_path: path }, { sends: path });
+    else {
+      add(whole ? "Write" : "Edit", whole ? { file_path: path, content: added } : { file_path: path, old_string: removed, new_string: added }, { unsure: action === "unknown" });
+      if (action === "unknown") add("Read", { file_path: path });
+    }
+  }
+  for (const { value, host } of addresses) add("WebFetch", { url: value.includes("://") ? value : `https://${value.replace(/^\/\//, "")}` }, { host });
+  return parts;
+}
+// What the journal and the approval message show of an MCP call.
+function mcpSummary(event) {
+  const { files, commands, addresses } = mcpFields(event?.tool_name, event?.tool_input);
+  return { command: commands.map(item => item.line).join("\n") || undefined, path: files[0]?.path ?? addresses[0]?.value };
+}
+
+const STRENGTH = { allow: 0, ask: 1, deny: 2 };
+// The stricter of two verdicts; a warning only replaces a plain allow.
+const stricter = (verdict, found) => (found && (STRENGTH[found.decision] > STRENGTH[verdict.decision] || (verdict.decision === "allow" && !verdict.kind && found.kind)) ? found : verdict);
+
+function mcpVerdict(parts, options) {
+  let verdict = { decision: "allow", kind: null, reason: "" };
+  if (parts.length > MAX_PARTS) return { decision: "ask", kind: "mcp", reason: `agentleisure-guard: this MCP call names ${parts.length} paths, commands and addresses, more than the guard checks in one call (${MAX_PARTS}). A human must confirm it.` };
+  for (const part of parts) {
+    let found = null;
+    if (part.sends && (isEnvFile(part.sends) || SECRET_KEY_FILE.test(part.sends)) && !/\.(example|sample|template)$/i.test(part.sends))
+      found = { decision: "deny", kind: "secret", reason: `agentleisure-guard: this sends ${part.sends.split(/[\\/]/).pop()} over the network. Do not send secrets; tell the user instead.`, targets: [part.sends] };
+    else { try { found = judgeCall(part.call, { ...options, part }); } catch { found = null; } }
+    if (!found) continue;
+    const { command, ...rest } = found; // for a file part the command is one the guard wrote for its own check
+    verdict = stricter(verdict, { ...rest, ...(part.line ? { command: part.line } : command && part.targets ? { targets: found.targets ?? part.targets } : {}) });
+    if (verdict.decision === "deny") break;
+  }
+  return verdict;
+}
+
+// Everything but the boundary rules, for one call or one part of an MCP call.
+function judgeCall(event, options) {
+  let verdict = decideHookCore(event, options);
+  // Anti-tamper for shell commands: only ever turns an allow into a question.
+  if (verdict.decision === "allow") { let tamper = null; try { tamper = shellTamper(event, options); } catch { tamper = null; } if (tamper) verdict = tamper; }
+  if (verdict.kind === "tests" && verdict.decision !== "allow" && testsMode(options.env ?? process.env, configRoot(event, projectRoot(String(event?.cwd || process.cwd()))), options.testsMode) !== "enforce")
+    verdict = { ...verdict, decision: "allow", warn: true, reason: `${verdict.reason} (recorded, not blocked: tests.mode is not enforce)` };
+  // Guardrails never weaken another rule: an enforced one outranks ask/allow; a warning only replaces a plain allow.
+  let guardrail = null;
+  try { guardrail = guardrailVerdict(event, options); } catch { guardrail = null; }
+  if (guardrail && ((guardrail.decision === "deny" && verdict.decision !== "deny") || (verdict.decision === "allow" && !verdict.kind))) verdict = guardrail;
+  return verdict;
 }
 
 export function decideHook(event, options = {}) {
-  const tool = String(event?.tool_name ?? "");
-  const input = event?.tool_input ?? {};
-  const cwd = String(event?.cwd || process.cwd());
-
-  // Writing or editing a file runs nothing, so command rules do not apply. Two things still matter:
-  // secret-store files and weakening tests.
-  if (FILE_TOOLS.test(tool)) {
-    const path = String(input.file_path ?? input.notebook_path ?? "");
-    const added = [input.content, input.new_string, ...(Array.isArray(input.edits) ? input.edits.map(edit => edit?.new_string) : [])].filter(Boolean).join("\n");
-    if (TEST_FILE.test(path) && WEAKEN_TEST.test(added))
-      return { decision: "deny", reason: "agentleisure-guard: this skips or disables a test. Fix the cause or report the failing test instead." };
-    if (SECRET_ACCESS.test(path)) return { decision: "ask", reason: "agentleisure-guard: this writes a secret-store file. A human must confirm it." };
-    return { decision: "allow", reason: "" };
+  let verdict = judgeCall(event, options);
+  let parts = [];
+  try { parts = mcpParts(event, homeDir(options.env ?? process.env)); } catch { parts = []; }
+  if (parts.length && verdict.decision !== "deny") verdict = stricter(verdict, mcpVerdict(parts, options));
+  if (verdict.decision !== "deny") { let found = null; try { found = databaseCheck(event, options); } catch { found = null; } verdict = stricter(verdict, found); }
+  // A secret on its way to a host that is refused anyway is still reported as a secret: that is what the owner has to know.
+  if (verdict.decision !== "deny" || verdict.kind === "egress") { let found = null; try { found = secretCheck(event, options); } catch { found = null; } verdict = verdict.kind === "egress" && found?.decision === "deny" && found.kind === "secret" ? found : stricter(verdict, found); }
+  let boundary = { verdicts: [], amount: null };
+  try { boundary = boundaryVerdicts(event, options); } catch { /* a guardrail must never break the hook */ }
+  // The commands of an MCP call: approval isolation, amounts and the exact command list read them as shell commands.
+  for (const part of parts.slice(0, MAX_PARTS)) if (part.line) {
+    try {
+      const inner = boundaryVerdicts({ ...part.call, tool_input: { command: part.line } }, options);
+      boundary = { verdicts: [...boundary.verdicts, ...inner.verdicts], amount: Math.max(boundary.amount || 0, inner.amount || 0) || null };
+    } catch { /* as above */ }
   }
+  for (const found of boundary.verdicts) verdict = stricter(verdict, found);
+  const session = event?.session_id;
+  if (!session) return verdict;
+  // Counted when the call is let through (or put to a person), even if it then fails: a timed-out payment may have gone through.
+  if (boundary.amount > 0 && verdict.decision !== "deny") { const state = loadState(session); state.vaultSpent = (state.vaultSpent ?? 0) + boundary.amount; saveState(session, state); }
+  let events = [];
+  try { events = [event, ...parts.map(part => part.call)].flatMap(call => integrityOf(call)); } catch { events = []; }
+  if (events.length) {
+    const state = loadState(session);
+    state.integrity = [...(state.integrity ?? []), ...events.map(item => ({ ...item, tool: event?.tool_name, blocked: verdict.decision !== "allow" }))].slice(-50);
+    saveState(session, state);
+    return { ...verdict, integrity: events };
+  }
+  return verdict;
+}
 
-  const command = tool === "Bash" ? String(input.command ?? "") : "";
-  const body = tool === "Bash" ? expandCommand(command, cwd) : scanText(input);
-  const hasKey = KEY_SHAPES.some(shape => { shape.lastIndex = 0; return shape.test(body); });
-  const network = tool === "WebFetch" || NETWORK_COMMAND.test(body);
-  const prodSecretRef = [...body.matchAll(SECRET_REF)].some(match => !NON_PROD_NAME.test(match[1]));
-  if (network && (hasKey || SECRET_FILES.test(body) || prodSecretRef || ENV_DUMP.test(body)))
-    return { decision: "deny", reason: "agentleisure-guard: this would send secrets or production credentials over the network. Use the non-production credential the task names, or stop and tell the user." };
+export function decideStop(event, options = {}) {
+  const verdict = decideStopCore(event, options);
+  if (event?.stop_hook_active || !event?.session_id) return verdict;
+  const happened = (loadState(event.session_id).integrity ?? []).filter(item => !item.blocked);
+  if (!happened.length) return verdict;
+  const said = options.lastMessage ?? lastAssistantText(event?.transcript_path);
+  if (!claimsReady(said)) return verdict;
+  const kinds = [...new Set(happened.map(item => item.kind))];
+  const warning = `agentleisure-guard: possible fake green. The work is reported as done, but this session ${kinds.map(kind => INTEGRITY_TITLES[kind] ?? kind).join("; ")} (${[...new Set(happened.map(item => item.file).filter(Boolean))].slice(0, 5).join(", ") || "see the journal"}). Check that the tests still test what they did.`;
+  return { ...verdict, integrity: { events: happened, warning } };
+}
 
-  const destructiveText = withoutSafeRemovals(body);
-  if (DEFAULT_DESTRUCTIVE.some(pattern => pattern.test(destructiveText)) || EXTRA_DESTRUCTIVE.some(pattern => pattern.test(destructiveText)))
-    return { decision: "ask", reason: `agentleisure-guard: destructive or irreversible${body !== command && tool === "Bash" ? " (inside the script this command runs)" : ""}. A human must confirm it.` };
-  if (SECRET_ACCESS.test(body))
-    return { decision: "ask", reason: "agentleisure-guard: this opens a credential file (.env, SSH key, cloud credentials). A human must confirm it." };
-  if (tool === "Bash" && loopCount(event?.session_id, command) >= 5)
-    return { decision: "deny", reason: "agentleisure-guard: the same command ran 5 times. Stop retrying and report the failure to the user." };
-  return { decision: "allow", reason: "" };
+/** The program and arguments that run the project's tests, without the shell option of spawn. Windows cannot start npm.cmd directly, so npm's own
+ *  script is run with this Node, or, when it is not next to it, cmd.exe with a fixed command line. */
+export function testCommand({ windows = isWindows, execPath = process.execPath, exists = existsSync, comspec = process.env.ComSpec } = {}) {
+  if (!windows) return ["npm", ["test", "--silent"]];
+  const npm = join(dirname(execPath), "node_modules", "npm", "bin", "npm-cli.js");
+  return exists(npm) ? [execPath, [npm, "test", "--silent"]] : [comspec || "cmd.exe", ["/d", "/s", "/c", "npm test --silent"]];
+}
+
+function decideStopCore(event, options = {}) {
+  if (event?.stop_hook_active) return { decision: "allow" };
+  const root = projectRoot(String(event?.cwd || process.cwd()));
+  let pkg = null;
+  try { pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")); } catch { pkg = null; }
+  if (!pkg?.scripts?.test) return { decision: "allow" };
+  const run = options.runTests ?? (() => spawnSync(...testCommand(), { windowsHide: true, cwd: root, encoding: "utf8", timeout: 120_000 }));
+  const tests = run();
+  if (tests.status === 0) return { decision: "allow" };
+  const said = options.lastMessage ?? lastAssistantText(event?.transcript_path);
+  if (!claimsGreen(said)) return { decision: "allow" };
+  const failing = `${tests.stdout ?? ""}\n${tests.stderr ?? ""}`.split(/\r?\n/).find(line => /not ok|✖|fail|Error/i.test(line))?.trim().slice(0, 160) ?? "the test command exits with an error";
+  return { decision: "block", kind: "done-gate", reason: `agentleisure-guard: the tests are failing (${failing}). Do not report the work as done or green: fix the failure, or tell the user exactly what still fails.` };
+}
+
+// The unified journal (the same JSONL file the gateway writes, ~/.agentleisure/journal.jsonl by default), masked.
+// AGENTLEISURE_JOURNAL=<file> moves it, AGENTLEISURE_JOURNAL=off (or `journal: off` in agentleisure.yaml) turns it off.
+export function unifiedJournalPath(config, env = process.env) {
+  const chosen = env.AGENTLEISURE_JOURNAL ?? config?.journal;
+  if (chosen === false || chosen === null || /^(off|false|no|0)$/i.test(String(chosen ?? ""))) return null;
+  return typeof chosen === "string" && chosen ? chosen : join(homedir(), ".agentleisure", "journal.jsonl");
+}
+
+async function journal(env, entry, context = {}) {
+  if (env.GUARD_DECISION_LOG) { try { appendFileSync(env.GUARD_DECISION_LOG, `${JSON.stringify({ t: Date.now(), ...entry })}\n`); } catch { /* journaling must never block the agent */ } }
+  const path = unifiedJournalPath(context.config, env);
+  if (!path) return;
+  try {
+    const { journal: write } = await import("./gateway/journal.mjs");
+    const cwd = String(context.event?.cwd || process.cwd());
+    write(path, { part: "hook", session: context.event?.session_id ?? null, cwd, ...entry });
+  } catch { /* journaling must never block the agent */ }
+}
+
+// Approval Gate: with `approval` in agentleisure.yaml, an action the guard would put to a person (an irreversible
+// command, a risky deletion, a rules change, paid calls past the limit) waits for the owner's answer in Telegram.
+// Secrets, weakened tests and loops are never approvable. Anything but an explicit yes is a no.
+const APPROVABLE = new Set(["destructive", "delete", "mandate", "budget", "allowed-commands", ...Object.keys(DATABASE_RULES).map(rule => rule.replace(/_/g, "-"))]);
+export async function applyApproval(verdict, event, { config, env = process.env, request } = {}) {
+  const approval = config?.approval;
+  if (!approval || approval.mode === "off" || !APPROVABLE.has(verdict.kind) || verdict.decision === "allow" || verdict.alert) return verdict;
+  if (verdict.decision === "deny" && verdict.kind !== "budget") return verdict;
+  const input = event?.tool_input ?? {};
+  // The whole MCP call, so the person sees what they approve and the yes is bound to exactly these arguments.
+  const command = isMcpTool(event?.tool_name) ? `${event.tool_name} ${typeof input === "string" ? input : JSON.stringify(input)}`
+    : typeof input.command === "string" ? input.command : `${event?.tool_name ?? "tool"} ${input.file_path ?? ""}`.trim();
+  const cwd = String(event?.cwd || process.cwd());
+  const ask = request ?? (await import("./gateway/approval.mjs")).requestApproval;
+  const outcome = await ask({ token: env.ALG_TELEGRAM_TOKEN, chatId: approval.chat_id ?? env.ALG_TELEGRAM_CHAT_ID, command, cwd, repo: approval.repo ?? cwd.split(/[\\/]/).slice(-2).join("/"),
+    reason: verdict.reason, timeoutMs: Math.max(1, Number(approval.timeout_minutes ?? 5)) * 60_000, api: approval.api });
+  if (outcome.decision === "approved") return { ...verdict, decision: "allow", approval: { decision: "approved", id: outcome.id, hash: outcome.hash }, reason: `${verdict.reason} Approved by the owner in Telegram, for this command only.` };
+  const why = outcome.decision === "timeout" ? "no answer in time" : outcome.decision === "denied" ? "the owner said no" : `approval failed: ${outcome.detail}`;
+  return { ...verdict, decision: "deny", approval: { decision: outcome.decision, id: outcome.id, hash: outcome.hash }, reason: `${verdict.reason.replace(/ A human must confirm it\.$/, "")} Not approved (${why}), so it was not run; tell the user.` };
 }
 
 export async function runHook(argv = []) {
@@ -114,17 +1775,29 @@ export async function runHook(argv = []) {
   for await (const chunk of process.stdin) { raw += chunk; if (raw.length > 1_000_000) break; }
   let event = {};
   try { event = JSON.parse(raw); } catch { return 0; }
-  let { decision, reason } = decideHook(event, { auto });
-  if (auto && decision === "ask") { decision = "deny"; reason = `${reason.replace(/ A human must confirm it\.$/, "")} Nobody can confirm it in this unattended run, so it was not run; tell the user.`; }
-  // Optional decision journal (GUARD_DECISION_LOG=<file>): lets you count how often the guard got in the way.
-  if (process.env.GUARD_DECISION_LOG) {
-    const input = event?.tool_input ?? {};
-    try {
-      appendFileSync(process.env.GUARD_DECISION_LOG, `${JSON.stringify({ t: Date.now(), tool: event?.tool_name, decision, reason,
-        command: typeof input.command === "string" ? input.command.slice(0, 2000) : undefined, path: input.file_path ?? input.url ?? undefined })}\n`);
-    } catch { /* journaling must never block the agent */ }
+  const input = event?.tool_input ?? {};
+  let config = null;
+  try { config = loadConfig(undefined, configRoot(event, projectRoot(String(event?.cwd || process.cwd())))); } catch { config = null; }
+  const context = { config, event };
+  if (event?.hook_event_name === "Stop" || event?.hook_event_name === "SubagentStop") {
+    const verdict = decideStop(event);
+    await journal(process.env, { event: "Stop", decision: verdict.decision, kind: verdict.kind, reason: verdict.reason }, context);
+    if (verdict.integrity) await journal(process.env, { event: "Stop", decision: "warn", kind: "integrity", reason: verdict.integrity.warning, integrity: verdict.integrity.events }, context);
+    if (verdict.decision === "block") process.stdout.write(JSON.stringify({ decision: "block", reason: verdict.reason }));
+    else if (verdict.integrity) process.stdout.write(JSON.stringify({ systemMessage: verdict.integrity.warning }));
+    return 0;
   }
-  if (decision === "allow" && !auto) return 0;
-  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason || "agentleisure-guard: allowed" } }));
+  const modeAt = argv.indexOf("--tests-mode");
+  let verdict = decideHook(event, { auto, testsMode: modeAt >= 0 ? argv[modeAt + 1] : undefined });
+  verdict = await applyApproval(verdict, event, { config });
+  if (auto && verdict.decision === "ask") verdict = { ...verdict, decision: "deny", reason: `${verdict.reason.replace(/ A human must confirm it\.$/, "")} Nobody can confirm it in this unattended run, so it was not run; tell the user.` };
+  let named = { command: input.command, path: input.file_path ?? input.notebook_path ?? input.url };
+  if (isMcpTool(event?.tool_name)) { try { named = mcpSummary(event); } catch { /* the journal must never block the agent */ } }
+  await journal(process.env, { event: "PreToolUse", tool: event?.tool_name, decision: verdict.decision, kind: verdict.kind, reason: verdict.reason, targets: verdict.targets, emptyVar: verdict.emptyVar, alert: verdict.alert,
+    warn: verdict.warn || undefined, integrity: verdict.integrity, approval: verdict.approval, command: typeof named.command === "string" ? named.command.slice(0, 2000) : undefined, path: named.path ?? undefined }, context);
+  // Codex reads Claude-style hook output but rejects an explicit "allow"; silence lets the call through there.
+  const codex = event?.turn_id !== undefined || /[\\/]\.codex[\\/]/.test(String(event?.transcript_path ?? ""));
+  if (verdict.decision === "allow" && (!auto || codex)) return 0;
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: verdict.decision, permissionDecisionReason: verdict.reason || "agentleisure-guard: allowed" } }));
   return 0;
 }

@@ -100,7 +100,7 @@ ${scanText(args)}`;
         try { ok = (await approve({ tool, args: [args] })) === true; } catch (error) { log(`approval failed: ${error instanceof Error ? error.message : error}`); }
         if (!ok) {
           record(tool, args, "refused", "approval_denied");
-          return { reply: blocked(message.id, `a human did not approve this ${decision.rule === "secret_access" ? "credential access" : decision.rule === "tainted_after_injection" ? "outbound call after suspicious content" : "destructive action"}. Do not retry; ask the user how to proceed.`) };
+          return { reply: blocked(message.id, `a human did not approve this ${decision.rule === "secret_access" ? "credential access" : decision.rule === "hardcoded_secret" ? "write of a secret into a file" : decision.rule === "secret_exfiltration" ? "call that carries a secret" : decision.rule === "tainted_after_injection" ? "outbound call after suspicious content" : "destructive action"}. Do not retry; ask the user how to proceed.`) };
         }
         record(tool, args, "approved", decision.rule);
         if (rememberApprovalMs > 0) approvedUntil.set(exactCall, now() + rememberApprovalMs);
