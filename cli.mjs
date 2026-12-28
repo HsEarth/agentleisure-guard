@@ -9,10 +9,13 @@
 //   agentleisure-guard doctor [--strict] [--json]               is the guard switched on here, and with which settings
 //   agentleisure-guard audit [dir] [--strict] [--sarif]         hidden instructions, risky settings and secrets in agent config files
 //   git diff | agentleisure-guard proof --diff - --claim "<text>"    does what the agent says it did fit the diff
-//   agentleisure-guard hook                                     Claude Code PreToolUse hook (local rules)
+//   agentleisure-guard pr-comment --audit <json> --proof <json> both reports as one comment on a pull request
+//   agentleisure-guard hook [--agent <name>]                    the hook of Claude Code, Cursor, Codex, Windsurf, OpenHands (local rules)
+//   agentleisure-guard init --agent <name>|all                  put that hook into the project's settings of an agent
 //   agentleisure-guard report [--since 24h] [--markdown]        what the guard allowed, asked about and denied
 //   agentleisure-guard report --sarif --fail-on deny            the same for CI: SARIF 2.1.0, exit code 3 on a denied call
 //   agentleisure-guard defrag [file] [--json]                   prune the repetition out of a transcript or log
+//   agentleisure-guard license verify <key>                     check a Pro or Team key; no command needs one
 //   agentleisure-guard init [--preset standard|sandbox-lockdown] write agentleisure.yaml from a preset
 //   agentleisure-guard init --preset spend-vault                caps, expiry and approval isolation for an agent that can pay
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -62,13 +65,18 @@ const HELP = `agentleisure-guard: hard limits for AI agent tools
       For an agent that can pay: per-call and total USD caps, expired actions refused, no access to its own approval
       codes or caps.
 
+  agentleisure-guard init --agent claude|cursor|codex|windsurf|openhands|all [--force]
+      Put the guard hook into this project's settings of one agent, several (cursor,codex) or all five. Other settings and
+      hooks stay. A guard hook with other settings is replaced only with --force. With --preset it writes agentleisure.yaml
+      too. Exit codes: 0 done, 1 a file was left alone, 2 wrong option.
+
   agentleisure-guard blast [--json] [--fix] [--publish "<setup name>"]
       What your agent can break on this machine right now, with fixes. Secrets never leave the machine.
       Run "agentleisure-guard blast --help" for options.
 
   agentleisure-guard doctor [--root <dir>] [--json] [--strict]
-      Is the guard switched on in this project? Checks the hook settings of Claude Code, Cursor and Codex, the mcp__.* matcher,
-      agentleisure.yaml, agentleisure.policy.json, the guard's own files and the journal. Changes nothing, never opens .env.
+      Is the guard switched on in this project? Checks the hook settings of Claude Code, Cursor, Codex, Windsurf and
+      OpenHands, the mcp__.* matcher, agentleisure.yaml,agentleisure.policy.json, the guard's own files and the journal. Changes nothing, never opens .env.
       --strict: exit code 1 on a warning or a failure.
 
   agentleisure-guard audit [<dir> | --file <path>] [--json | --sarif | --markdown] [--strict]
@@ -85,8 +93,13 @@ const HELP = `agentleisure-guard: hard limits for AI agent tools
       digest. Reads the diff you give it and starts no program. --strict: exit code 1 on a critical or high finding.
       Run "agentleisure-guard proof --help" for all options.
 
-  agentleisure-guard hook
+  agentleisure-guard pr-comment [--audit <audit.json>] [--proof <proof.json>] [--dry-run] [--strict]
+      The JSON reports of audit and proof as one comment on a pull request, changed on the next run instead of added again.
+      Needs GITHUB_TOKEN. Run "agentleisure-guard pr-comment --help" for all options.
+
+  agentleisure-guard hook [--agent claude|cursor|codex|windsurf|openhands] [--auto]
       Claude Code PreToolUse hook: destructive commands ask first, secret uploads are refused. Local rules.
+      The other four agents do not stop at a hook's question: with --agent such a command is refused, with the reason.
 
   agentleisure-guard gateway [--config <file>] [--port <n>] [--mode observe|warn|enforce]
       Local gateway between the agent and the model APIs: budgets, loops, secret masking.
@@ -107,6 +120,9 @@ const HELP = `agentleisure-guard: hard limits for AI agent tools
       Prune the repetition out of a transcript or log (a file, or standard input): colour codes, progress bars, repeated
       lines, failed retries, outputs and messages. Fixed rules, no model. If an identifier, goal, decision or next step
       would be lost, the text comes back unchanged. Pruned text on stdout, sizes on stderr; --json prints both as data.
+
+  agentleisure-guard license [status] | license verify [<key>] [--online] [--json]
+      Checks a Pro or Team license key offline. Every command here is free and works without one.
 
   agentleisure-guard check <tool> '<json args>'
   agentleisure-guard scan <file>    (use - for stdin)
@@ -209,22 +225,32 @@ The state before this restore is saved as ${result.previous}` : ""}
 } else if (command === "proof") {
   const { runProof } = await import("./proof.mjs");
   process.exitCode = await runProof(rest);
+} else if (command === "pr-comment") {
+  const { runPrComment } = await import("./pr-comment.mjs");
+  process.exitCode = await runPrComment(rest);
 } else if (command === "hook") {
   process.exitCode = await runHook(rest);
 } else if (command === "init") {
-  let preset = "standard", out = "agentleisure.yaml", force = false, bad = null;
+  let preset = "standard", out = "agentleisure.yaml", force = false, bad = null, yaml = false, agents = null;
   for (let index = 0; index < rest.length; index++) {
     const flag = rest[index];
-    if (flag === "--preset" || flag === "--out") {
+    if (flag === "--preset" || flag === "--out" || flag === "--agent") {
       const value = rest[++index];
       if (!value || value.startsWith("--")) { bad = `${flag} needs a value`; break; }
+      if (flag === "--agent") { agents = agents ? `${agents},${value}` : value; continue; }
+      yaml = true;
       if (flag === "--preset") preset = value; else out = value;
     } else if (flag === "--force") force = true;
     else { bad = `unknown option ${flag}`; break; }
   }
   const { PRESET_NAMES, renderPresetYaml } = await import("./gateway/config.mjs");
   if (!bad && !PRESET_NAMES.includes(preset)) bad = `unknown preset "${preset}". Known presets: ${PRESET_NAMES.join(", ")}`;
-  if (bad) { process.stderr.write(`${bad}\nusage: agentleisure-guard init [--preset ${PRESET_NAMES.join("|")}] [--out <file>] [--force]\n`); process.exitCode = 2; }
+  const { agentList, runInstall } = await import("./install.mjs");
+  const chosen = agents === null ? { ids: [] } : agentList(agents);
+  if (!bad && !chosen.ids) bad = `unknown agent "${chosen.unknown}". Known agents: claude, cursor, codex, windsurf, openhands, all`;
+  if (!bad && chosen.ids.length) process.exitCode = runInstall(chosen.ids, { force });
+  if (bad) { process.stderr.write(`${bad}\nusage: agentleisure-guard init [--preset ${PRESET_NAMES.join("|")}] [--out <file>] [--agent claude|cursor|codex|windsurf|openhands|all] [--force]\n`); process.exitCode = 2; }
+  else if (chosen.ids.length && !yaml) { /* only the hook was asked for */ }
   else if (existsSync(out) && !force) { process.stderr.write(`${out} already exists. Use --force to overwrite it.\n`); process.exitCode = 1; }
   else {
     try { writeFileSync(out, renderPresetYaml(preset)); process.stdout.write(`Created ${out} (preset: ${preset}). The hook and the gateway read it from the project folder.\n`); }
@@ -253,6 +279,9 @@ The state before this restore is saved as ${result.previous}` : ""}
 } else if (command === "defrag") {
   const { runDefrag } = await import("./defrag.mjs");
   process.exitCode = await runDefrag(rest);
+} else if (command === "license") {
+  const { runLicense } = await import("./license.mjs");
+  process.exitCode = await runLicense(rest);
 } else if (command === "check") {
   const [tool, raw = "{}"] = rest;
   let args = raw;

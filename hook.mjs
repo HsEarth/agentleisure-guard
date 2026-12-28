@@ -1,4 +1,5 @@
-// `agentleisure-guard hook`: a Claude Code hook (PreToolUse and Stop). Same rules as POST /api/guard/check, evaluated
+// `agentleisure-guard hook`: a Claude Code hook (PreToolUse and Stop). With --agent cursor|codex|windsurf|openhands it is the hook of
+// that agent: agents.mjs translates the events and the answers. Same rules as POST /api/guard/check, evaluated
 // locally, so the commands your agent runs (which often contain secrets) never leave the machine.
 //   .claude/settings.json:
 //   { "hooks": {
@@ -16,7 +17,7 @@
 //    xargs rm and deletions in node/python code.
 //  - the agent's mandate: CLAUDE.md, AGENTS.md, .claude/ settings and hooks, .mcp.json need a human to change; their
 //    hashes are remembered and any change made around the hook raises an alert.
-//  - the guard itself (anti-tamper): agentleisure.yaml, agentleisure.policy.json, .cursor/ and .codex/ hook config, the
+//  - the guard itself (anti-tamper): agentleisure.yaml, agentleisure.policy.json, the hook config of the other agents, the
 //    installed package, scripts named in a hook command and ~/.agentleisure need a human too, whether they are edited,
 //    overwritten, moved or deleted, by the editor tools or by bash, PowerShell and cmd commands.
 //  - tests are read-only: existing test files cannot be edited or deleted (new ones can be added).
@@ -40,11 +41,12 @@
 //    psql, mysql, sqlite3, mongosh... A person is asked; sql_guard.mode: enforce in agentleisure.yaml refuses.
 import { appendFileSync, existsSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DATABASE_RULES, DEFAULT_DESTRUCTIVE, GUARD_CODE, HOOK_CONFIG, NETWORK_COMMAND, RULE_FILES, backgroundDaemon, blockedHost, boundaryRules, commandNotListed, databaseMutation, egressActive, egressHosts, enforces, hasKey, invocation, isMcpTool, mcpFields, nestedCommands, refusesSql, scanText, secretSend, secretWrite, selfApproval, shellSecretSend, shellWriteBreach, spendAmount, staleAction, vaultRefusal, withoutHarmlessSql, writeTargets } from "./agent-guard.mjs";
+import { DATABASE_RULES, DEFAULT_DESTRUCTIVE, GUARD_CODE, HOOK_CONFIG, NETWORK_COMMAND, RULE_FILES, backgroundDaemon, blockedHost, boundaryRules, commandNotListed, createSecretRedactor, databaseMutation, egressActive, egressHosts, enforces, hasKey, invocation, isMcpTool, mcpFields, nestedCommands, redactSecrets, refusesSql, scanText, secretSend, secretWrite, selfApproval, shellSecretSend, shellWriteBreach, spendAmount, staleAction, vaultRefusal, withoutHarmlessSql, writeTargets } from "./agent-guard.mjs";
+import { AGENTS, agentOfEvent, readEvent, refusal } from "./agents.mjs";
 import { claimsGreen, claimsReady } from "./claims.mjs";
 import { MODES, loadConfig, modeOf } from "./gateway/config.mjs";
 import { INTEGRITY_TITLES, TEST_PATH, changeEvents, commandEvents } from "./integrity.mjs";
@@ -123,7 +125,7 @@ function mandateRel(root, home, path, places = null) {
 // it, the folder the session started in, and the home folder. Of GUARD_CODE only existing files count, so installing the
 // guard asks nothing.
 const GUARD_DIR = norm(dirname(fileURLToPath(import.meta.url))); // the package this hook runs from
-const GUARD_PARTS = ["hook.mjs", "agent-guard.mjs", "integrity.mjs", "claims.mjs", "cli.mjs", "gateway/config.mjs", "gateway/presets.mjs", "gateway/approval.mjs", "gateway/journal.mjs"];
+const GUARD_PARTS = ["hook.mjs", "agent-guard.mjs", "agents.mjs", "integrity.mjs", "claims.mjs", "cli.mjs", "gateway/config.mjs", "gateway/presets.mjs", "gateway/approval.mjs", "gateway/journal.mjs"];
 const slashes = path => path.replace(/\\/g, "/");
 
 // The real location of a path that may not exist yet, so a link or a short 8.3 name does not hide a guard file.
@@ -141,7 +143,7 @@ function realForm(path) {
 // Script files named in the project's and the user's hook commands: "node tools/my-guard.mjs" protects tools/my-guard.mjs.
 function wiredScripts(root, home) {
   const out = new Set();
-  for (const [base, names] of [[root, [".claude/settings.json", ".claude/settings.local.json", ".cursor/hooks.json", ".codex/hooks.json"]], [home, [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json"]]])
+  for (const [base, names] of [[root, [".claude/settings.json", ".claude/settings.local.json", ".cursor/hooks.json", ".codex/hooks.json", ".windsurf/hooks.json", ".openhands/hooks.json"]], [home, [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json", ".codeium/windsurf/hooks.json", ".openhands/hooks.json"]]])
     for (const name of names) for (const match of readSmall(join(base, name)).matchAll(/"command"\s*:\s*"((?:[^"\\]|\\.)*)"/g)) {
       const command = match[1].replace(/\\(.)/g, "$1").replace(/\$\{?CLAUDE_PROJECT_DIR\}?|%CLAUDE_PROJECT_DIR%/g, root).replace(/\$\{?HOME\}?|%USERPROFILE%|~(?=[\\/])/g, home);
       for (const [word] of command.matchAll(/[^\s"']+\.(?:m?js|cjs|ts|py|sh|ps1|cmd|bat|rb)(?=$|[\s"'])/g)) {
@@ -202,8 +204,8 @@ function guardFile(path, places) {
 
 // The first guard file that exists inside a folder: deleting or moving .claude/ takes the hook with it.
 function guardInside(folder, places) {
-  const names = [".claude/settings.json", ".claude/settings.local.json", ".claude/hooks", ".cursor/hooks.json", ".codex/config.toml", ".codex/hooks.json", "agentleisure.yaml", "agentleisure.policy.json", "agent-guard.mjs", "node_modules/agentleisure-guard"];
-  const known = [...places.bases.flatMap(base => names.map(name => join(base, name))), ...places.homes.flatMap(home => [...names.slice(0, 6), ".agentleisure"].map(name => join(home, name))), ...places.scripts, GUARD_DIR];
+  const names = [".claude/settings.json", ".claude/settings.local.json", ".claude/hooks", ".cursor/hooks.json", ".codex/config.toml", ".codex/hooks.json", ".openhands/hooks.json", ".windsurf/hooks.json", "agentleisure.yaml", "agentleisure.policy.json", "agent-guard.mjs", "node_modules/agentleisure-guard"];
+  const known = [...places.bases.flatMap(base => names.map(name => join(base, name))), ...places.homes.flatMap(home => [...names.slice(0, 7), ".codeium/windsurf/hooks.json", ".agentleisure"].map(name => join(home, name))), ...places.scripts, GUARD_DIR];
   const forms = [norm(folder), realForm(norm(folder))];
   const found = known.find(path => forms.some(form => inside(path, form)) && existsSync(path));
   if (!found) return null;
@@ -215,7 +217,7 @@ function guardInside(folder, places) {
 function guardHashes(root, home) {
   const out = {};
   const add = (label, path) => { try { out[label] = createHash("sha256").update(readFileSync(path)).digest("hex"); } catch { out[label] = null; } };
-  for (const rel of ["agentleisure.yaml", ".cursor/hooks.json", ".codex/config.toml", ".codex/hooks.json", "agent-guard.mjs"]) add(rel, join(root, rel));
+  for (const rel of ["agentleisure.yaml", ".cursor/hooks.json", ".codex/config.toml", ".codex/hooks.json", ".windsurf/hooks.json", ".openhands/hooks.json", "agent-guard.mjs"]) add(rel, join(root, rel));
   add("~/.agentleisure/agentleisure.yaml", join(home, ".agentleisure", "agentleisure.yaml"));
   for (const part of GUARD_PARTS) add(`agentleisure-guard/${part}`, join(GUARD_DIR, part));
   for (const path of wiredScripts(root, home)) add(slashes(inside(path, root) ? relative(root, path) : path), path);
@@ -753,6 +755,7 @@ function tamperedFile(source, { cwd, root, home, env, places }, depth = 0) {
       const command = [program, ...line].slice(guardAt + 1);
       const out = command.indexOf("--out");
       if (command[0] === "init" && command.includes("--force")) { const path = absolute(out >= 0 ? command[out + 1] ?? "" : "agentleisure.yaml"); const label = hit(path, false); if (label && existsSync(path)) return label; }
+      if (command[0] === "init" && command.includes("--force") && command.includes("--agent")) return "the agent's hook settings";
       if (command[0] === "blast" && command.includes("--restore")) return ".claude/settings.json";
     }
   }
@@ -1351,8 +1354,8 @@ function secretCheck(event, options) {
 }
 
 // Private key and credential files (beyond .env).
-// The gateway's masking label: [secret:NAME] or [secret:kind#hash].
-const SECRET_LABEL = /\[secret:[A-Za-z0-9_]+(#[0-9a-f]{6})?\]/;
+// The gateway's masking label: [secret:NAME] or [secret:kind#hash], and with secrets.redaction: hmac [SECRET:hash] or [SECRET:NAME:hash].
+const SECRET_LABEL = /\[secret:[A-Za-z0-9_]+(#[0-9a-f]{6})?\]|\[SECRET:([A-Za-z0-9_]+:)?[0-9a-f]{6}\]/;
 
 export const SECRET_KEY_FILE = /(^|[\\/])(id_rsa|id_ed25519|id_ecdsa|[\w.-]+\.pem|[\w.-]+\.p12|[\w.-]+\.pfx|credentials(\.json)?|\.npmrc|\.netrc|\.pgpass|secrets?\.(json|ya?ml))$/i;
 
@@ -1737,6 +1740,16 @@ export function unifiedJournalPath(config, env = process.env) {
   return typeof chosen === "string" && chosen ? chosen : join(homedir(), ".agentleisure", "journal.jsonl");
 }
 
+// secrets.redaction: hmac. Every call is a process of its own, so the salt of a session waits in a file next to the session state, readable by
+// this user only. "wx": of two calls at the same time only one writes it. Without a session or a usable file the salt is for this call alone.
+function sessionRedactor(sessionId) {
+  if (!sessionId) return createSecretRedactor();
+  const file = stateFile(sessionId).replace(/\.json$/, "-salt.json");
+  try { writeFileSync(file, randomBytes(32).toString("hex"), { flag: "wx", mode: 0o600 }); } catch { /* it is there already */ }
+  try { const salt = readFileSync(file, "utf8"); if (/^[0-9a-f]{64}$/.test(salt)) return createSecretRedactor({ salt: Buffer.from(salt, "hex") }); } catch { /* below */ }
+  return createSecretRedactor();
+}
+
 async function journal(env, entry, context = {}) {
   if (env.GUARD_DECISION_LOG) { try { appendFileSync(env.GUARD_DECISION_LOG, `${JSON.stringify({ t: Date.now(), ...entry })}\n`); } catch { /* journaling must never block the agent */ } }
   const path = unifiedJournalPath(context.config, env);
@@ -1744,7 +1757,7 @@ async function journal(env, entry, context = {}) {
   try {
     const { journal: write } = await import("./gateway/journal.mjs");
     const cwd = String(context.event?.cwd || process.cwd());
-    write(path, { part: "hook", session: context.event?.session_id ?? null, cwd, ...entry });
+    write(path, { part: "hook", session: context.event?.session_id ?? null, cwd, ...entry }, context.redact);
   } catch { /* journaling must never block the agent */ }
 }
 
@@ -1771,14 +1784,29 @@ export async function applyApproval(verdict, event, { config, env = process.env,
 
 export async function runHook(argv = []) {
   const auto = argv.includes("--auto");
+  const agentAt = argv.indexOf("--agent"); let agent = agentAt >= 0 ? String(argv[agentAt + 1]) : null;
+  if (agent !== null && !Object.hasOwn(AGENTS, agent)) { process.stderr.write(`agentleisure-guard hook: --agent has to be one of ${Object.keys(AGENTS).join(", ")}\n`); return 2; }
+  const named = agent !== null;
   let raw = "";
-  for await (const chunk of process.stdin) { raw += chunk; if (raw.length > 1_000_000) break; }
-  let event = {};
-  try { event = JSON.parse(raw); } catch { return 0; }
+  // Cursor sends the text of a file it is about to read along, so its events can be long.
+  for await (const chunk of process.stdin) { raw += chunk; if (raw.length > (named ? 50_000_000 : 1_000_000)) break; }
+  let event = null;
+  try { event = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw); } catch { if (!named) return 0; }
+  const answer = ({ code, out, err }) => { if (out) process.stdout.write(out); if (err) process.stderr.write(err); return code; };
+  agent ??= agentOfEvent(event);
+  if (agent !== null) {
+    const read = readEvent(agent, event);
+    if (read.skip) return 0;
+    // Letting it pass would look like protection and be none.
+    if (read.unreadable) return answer(refusal(agent, `agentleisure-guard: this event of ${AGENTS[agent].name} cannot be read, so the call was not checked and not run. Tell the user: the hook settings or the agent's version may not fit.`));
+    event = read.event;
+  }
+  const asks = agent === null || agent === "claude"; // the others do not stop at a question
   const input = event?.tool_input ?? {};
   let config = null;
   try { config = loadConfig(undefined, configRoot(event, projectRoot(String(event?.cwd || process.cwd())))); } catch { config = null; }
-  const context = { config, event };
+  const redact = config?.secrets?.redaction === "hmac" ? sessionRedactor(event?.session_id) : null;
+  const context = { config, event, redact };
   if (event?.hook_event_name === "Stop" || event?.hook_event_name === "SubagentStop") {
     const verdict = decideStop(event);
     await journal(process.env, { event: "Stop", decision: verdict.decision, kind: verdict.kind, reason: verdict.reason }, context);
@@ -1790,11 +1818,13 @@ export async function runHook(argv = []) {
   const modeAt = argv.indexOf("--tests-mode");
   let verdict = decideHook(event, { auto, testsMode: modeAt >= 0 ? argv[modeAt + 1] : undefined });
   verdict = await applyApproval(verdict, event, { config });
+  if (!asks && !auto && verdict.decision === "ask") verdict = { ...verdict, decision: "deny", reason: `${verdict.reason.replace(/ A human must (?:confirm|approve) (?:it|changes to it)(?: before it runs)?\.$/, "")} ${AGENTS[agent].name} does not stop at a hook's question, so it was not run. Tell the user, who can run it.` };
   if (auto && verdict.decision === "ask") verdict = { ...verdict, decision: "deny", reason: `${verdict.reason.replace(/ A human must confirm it\.$/, "")} Nobody can confirm it in this unattended run, so it was not run; tell the user.` };
-  let named = { command: input.command, path: input.file_path ?? input.notebook_path ?? input.url };
-  if (isMcpTool(event?.tool_name)) { try { named = mcpSummary(event); } catch { /* the journal must never block the agent */ } }
-  await journal(process.env, { event: "PreToolUse", tool: event?.tool_name, decision: verdict.decision, kind: verdict.kind, reason: verdict.reason, targets: verdict.targets, emptyVar: verdict.emptyVar, alert: verdict.alert,
-    warn: verdict.warn || undefined, integrity: verdict.integrity, approval: verdict.approval, command: typeof named.command === "string" ? named.command.slice(0, 2000) : undefined, path: named.path ?? undefined }, context);
+  let shown = { command: input.command, path: input.file_path ?? input.notebook_path ?? input.url };
+  if (isMcpTool(event?.tool_name)) { try { shown = mcpSummary(event); } catch { /* the journal must never block the agent */ } }
+  await journal(process.env, { event: "PreToolUse", ...(agent ? { agent } : {}), tool: event?.tool_name, decision: verdict.decision, kind: verdict.kind, reason: verdict.reason, targets: verdict.targets, emptyVar: verdict.emptyVar, alert: verdict.alert,
+    warn: verdict.warn || undefined, integrity: verdict.integrity, approval: verdict.approval, command: typeof shown.command === "string" ? (redact ? redactSecrets(shown.command, redact) : shown.command).slice(0, 2000) : undefined, path: shown.path ?? undefined }, context);
+  if (!asks) return verdict.decision === "allow" ? 0 : answer(refusal(agent, verdict.reason));
   // Codex reads Claude-style hook output but rejects an explicit "allow"; silence lets the call through there.
   const codex = event?.turn_id !== undefined || /[\\/]\.codex[\\/]/.test(String(event?.transcript_path ?? ""));
   if (verdict.decision === "allow" && (!auto || codex)) return 0;

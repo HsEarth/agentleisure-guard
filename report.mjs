@@ -11,6 +11,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { loadConfig } from "./gateway/config.mjs";
+import { bloatLines, contextBloat } from "./gateway/context.mjs";
 import { mask, readJournal } from "./gateway/journal.mjs";
 import { INTEGRITY_TITLES, TEST_PATH } from "./integrity.mjs";
 import { clip, isAction, parseSince, partOf, renderSummaryMarkdown, renderSummaryText, securitySarif as sarifLog, securitySummary, timeOf, what } from "./report-core.mjs";
@@ -59,6 +60,7 @@ export function summarize(entries) {
   }
   const integrity = actions.flatMap(entry => (entry.integrity ?? []).map(event => ({ ...event, t: entry.t, tool: entry.tool, blocked: entry.decision === "deny" })));
   const testChanges = actions.filter(entry => (entry.path && TEST_PATH.test(String(entry.path))) || (entry.integrity ?? []).some(event => /^(test|assert)-/.test(event.kind)));
+  const bloat = contextBloat(sorted);
   const testFiles = new Set(testChanges.map(entry => entry.path ?? (entry.integrity ?? []).find(event => event.file)?.file).filter(Boolean));
   return {
     session: sorted.find(entry => entry.session)?.session ?? NO_SESSION,
@@ -78,6 +80,7 @@ export function summarize(entries) {
     usd: calls.reduce((sum, call) => sum + (typeof call.usd === "number" ? call.usd : 0), 0),
     unpriced: calls.filter(call => typeof call.usd !== "number").length,
     tokens: calls.reduce((sum, call) => sum + tokensOf(call.usage), 0),
+    replayRatio: bloat?.ratio ?? null, contextBloat: bloat, // tokens sent again per token of output (gateway/context.mjs)
     budgetRefusals: sorted.filter(entry => entry.part === "budget" && /deny/.test(String(entry.decision))),
     secrets: sorted.filter(entry => entry.part === "secrets"),
     secretsMasked: sorted.filter(entry => entry.part === "secrets").reduce((sum, entry) => sum + (entry.count ?? 0), 0),
@@ -95,6 +98,7 @@ export function verdictLine(s) {
   if (s.doneGate.length) parts.push(`"done" while tests failed: ${s.doneGate.length}`);
   if (s.approvals.length) parts.push(`${s.approvals.length} approval request${s.approvals.length === 1 ? "" : "s"}`);
   if (s.calls) parts.push(`${s.calls} model call${s.calls === 1 ? "" : "s"}, $${s.usd.toFixed(2)}${s.unpriced ? ` (+${s.unpriced} unpriced)` : ""}`);
+  if (s.contextBloat?.replayed) parts.push(`context replay ratio ${s.replayRatio}${s.contextBloat.warnings ? " (over the limit, see agentleisure-guard defrag)" : ""}`);
   if (s.budgetRefusals.length) parts.push(`${s.budgetRefusals.length} budget/loop refusal${s.budgetRefusals.length === 1 ? "" : "s"}`);
   if (s.secretsMasked) parts.push(`${s.secretsMasked} secret${s.secretsMasked === 1 ? "" : "s"} masked`);
   return parts.join(" · ");
@@ -125,6 +129,8 @@ export function renderHtml(s) {
     ["Spend", (s.calls ? `<p>${s.calls} model calls, ${s.tokens.toLocaleString("en-US")} tokens, <b>$${s.usd.toFixed(4)}</b>${s.unpriced ? `, ${s.unpriced} calls on models without a known price` : ""}.</p>` : "")
       + table(["Model", "Calls", "Tokens", "$"], Object.entries(s.byModel).map(([model, m]) => [esc(model), m.calls, m.tokens.toLocaleString("en-US"), `${m.usd.toFixed(4)}${m.unpriced ? ` (+${m.unpriced} unpriced)` : ""}`]), "No model calls went through the gateway (start it with agentleisure-guard gateway to see spend here).")
       + (s.budgetRefusals.length ? table(["Time", "Decision", "Rule", "Why"], s.budgetRefusals.map(e => [clock(timeOf(e)), badge(e.decision), esc(e.kind), esc(clip(e.reason))]), "") : "")],
+    ["Context replay", s.contextBloat ? bloatLines(s.contextBloat).map(line => `<p${/^Over /.test(line) ? ' class="warn"' : ""}>${esc(line)}</p>`).join("")
+      : table([], [], "No token usage in the journal, so there is nothing to compare.")],
     ["Approvals", table(["Time", "Action", "Answer", "Request"], s.approvals.map(e => [clock(timeOf(e)), code(what(e)), badge(e.approval.decision), esc(e.approval.id ?? "")]), "No approval requests.")],
     ["Secrets", table(["Time", "Where", "Decision", "Labels / reason"], [
       ...s.secrets.map(e => [clock(timeOf(e)), "request to the model", badge(e.decision), esc(`${(e.labels ?? []).join(", ")} (${e.count ?? 0})`)]),
@@ -163,7 +169,7 @@ details summary{cursor:pointer;margin:28px 0 8px;font-weight:600}
 <div class="tiles">
 ${tile("actions", s.actions)}${tile("blocked", s.blocked.length, s.blocked.length ? "bad" : "")}${tile("put to a person", s.asked.length, s.asked.length ? "warn" : "")}${tile("warnings", s.warned.length, s.warned.length ? "warn" : "")}
 ${tile("integrity marks", s.integrity.filter(e => !e.blocked).length, s.integrity.some(e => !e.blocked) ? "warn" : "")}${tile("test files touched", s.testFiles.length)}${tile("approvals", s.approvals.length)}
-${tile("model calls", s.calls)}${tile("spend, $", s.usd.toFixed(2), s.budgetRefusals.length ? "bad" : "")}${tile("secrets masked", s.secretsMasked)}
+${tile("model calls", s.calls)}${tile("spend, $", s.usd.toFixed(2), s.budgetRefusals.length ? "bad" : "")}${tile("context replay ratio", s.replayRatio ?? "-", s.contextBloat?.warnings ? "warn" : "")}${tile("secrets masked", s.secretsMasked)}
 </div>
 ${sections.map(([title, body]) => `<h2>${esc(title)}</h2>\n${body}`).join("\n")}
 <details><summary>Full timeline (${s.timeline.length} entries)</summary>

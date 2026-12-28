@@ -1,11 +1,15 @@
 // agentleisure-guard: hard limits for AI agent tools, local or through the AgentLeisure Guard API. MIT.
 export { inspectSetup, runDoctor } from "./doctor.mjs";
+export { AGENT_IDS } from "./agents.mjs";
+export { installAgent } from "./install.mjs";
+export { renderPrComment, runPrComment, upsertComment } from "./pr-comment.mjs";
 export { runAudit } from "./audit.mjs";
 export { RULES as AUDIT_RULES, auditFiles, auditSarif, renderAuditMarkdown } from "./audit-core.mjs";
 export { codingAgentWriteBoundary } from "./policy.mjs";
 export { runProof } from "./proof.mjs";
+export { LICENSE_TIERS, licenseStatus, runLicense, signLicense, verifyLicense, verifyLicenseOnline } from "./license.mjs";
 export { RULES as PROOF_RULES, proofSarif, proveDone, renderProofMarkdown } from "./proof-core.mjs";
-export { GuardError, DATABASE_RULES, DEFAULT_DESTRUCTIVE, databaseMutation, NETWORK_COMMAND, NETWORK_TOOL, SECRET_ACCESS, SECRET_FILES, classifyCall, isOutbound, egressHosts, hostAllowed, backgroundDaemon, spendAmount, isMcpTool, mcpFields, secretSend, secretWrite, isCredentialFile, KEY_SHAPES, scanText, scanUntrusted, entryHash, verifyJournal,
+export { GuardError, DATABASE_RULES, DEFAULT_DESTRUCTIVE, databaseMutation, NETWORK_COMMAND, NETWORK_TOOL, SECRET_ACCESS, SECRET_FILES, classifyCall, isOutbound, egressHosts, hostAllowed, backgroundDaemon, spendAmount, isMcpTool, mcpFields, secretSend, secretWrite, isCredentialFile, KEY_SHAPES, createSecretRedactor, scanText, scanUntrusted, entryHash, verifyJournal,
   agentLeisureApprover, createGuard } from "./agent-guard.mjs";
 import { GuardError } from "./agent-guard.mjs";
 

@@ -1,6 +1,6 @@
 {
   "name": "agentleisure-guard",
-  "version": "0.8.3",
+  "version": "0.8.4",
   "description": "Hard limits for AI agent tools: human approval for destructive actions, secret blocking, loop breaker, budget cap and a tamper-evident journal. Zero dependencies, zero install scripts.",
   "type": "module",
   "main": "./index.mjs",
@@ -61,6 +61,11 @@
     "audit-core.mjs",
     "proof.mjs",
     "proof-core.mjs",
+    "agents.mjs",
+    "install.mjs",
+    "pr-comment.mjs",
+    "license.mjs",
+    "action.yml",
     "README.md",
     "LICENSE"
   ],

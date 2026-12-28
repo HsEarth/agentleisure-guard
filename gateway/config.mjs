@@ -19,12 +19,17 @@ export const DEFAULTS = {
     mode: null, // null: use the top-level mode
     session_usd: 5, day_usd: 25,
     loop: { repeats: 4, error_repeats: 4 },
+    // A warning (console and journal, never a refusal) once the session has sent this many tokens again per token of output. null: off.
+    max_context_replay_ratio: null,
     prices: {}, // extra or overriding $/1M token prices: { model-id: { input, output, cache_write_5m, cache_write_1h, cache_read } }
   },
   secrets: {
     // Masking secrets in requests to the model is on by default: measured on 36 runs (warn vs enforce), it broke no
     // task, cost +0.5% and kept the cache share. Set secrets.mode: warn to only count them.
     mode: "enforce",
+    // label: [secret:NAME], the same in every session. hmac: [SECRET:NAME:a3f9c1], tagged with a random salt per session; the journal gets
+    // such tags too, instead of the first four characters of a key.
+    redaction: "label",
     roots: [], // folders whose .env files hold the secrets to mask; empty = the folder the gateway starts in
   },
   // Hook guardrails, both off until configured (no change for existing setups).

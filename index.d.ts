@@ -92,6 +92,9 @@ export const SECRET_FILES: RegExp;
 /** Credential files (.env, SSH keys, cloud credentials); opening one needs approval unless allowSecretAccess is set. */
 export const SECRET_ACCESS: RegExp;
 export const KEY_SHAPES: RegExp[];
+/** Writes a secret as [SECRET:a3f9c1], or [SECRET:NAME:a3f9c1] with a name: 6 hex digits of an HMAC-SHA256. The same secret gets the same
+ *  tag from one redactor. The salt is random unless you pass one (16 bytes or more); whoever has the salt can test guesses, so keep it secret. */
+export function createSecretRedactor(options?: { salt?: Uint8Array | string }): (secret: string, name?: string) => string;
 export function scanText(value: unknown, depth?: number): string;
 export type UntrustedFinding = { rule: string; severity: "low" | "medium" | "high"; why: string; excerpt: string };
 /** Heuristic check of text the agent did not write (pages, issues, PR comments, tool results) for instructions aimed at an AI. */
@@ -112,6 +115,9 @@ export type GuardOptions = BoundaryOptions & {
   approve?: ApproveFn;
   destructivePatterns?: RegExp[];
   secretValues?: (string | undefined)[];
+  /** How secrets are written into the journal: "label" (default) is [secret], "hmac" a tag such as [SECRET:a3f9c1] with a random salt for
+   *  each guard. secret_redaction works too. */
+  secretRedaction?: "label" | "hmac";
   maxFailures?: number;
   budgetUsd?: number;
   permissions?: Record<string, { allow?: RegExp[]; deny?: RegExp[] }>;
@@ -144,8 +150,16 @@ export function guardTool<A extends unknown[], R>(name: string, fn: (...args: A)
   onApprovalNeeded?: (approveUrl: string, decision: GuardDecision) => unknown }): (...args: A) => Promise<R>;
 
 
+export type AgentId = "claude" | "cursor" | "codex" | "windsurf" | "openhands";
+export const AGENT_IDS: readonly AgentId[];
+/** What `agentleisure-guard init --agent` does for one agent, in the folder `cwd`. "differs": there is a guard hook with other settings, replaced
+ *  only with `force`. "error": the file could not be read or written, see `why`. In both cases it was left as it is. */
+export function installAgent(agent: AgentId, options?: { cwd?: string; force?: boolean }): { agent: AgentId; file: string; status: "created" | "added" | "replaced" | "unchanged" | "differs" | "error"; why?: string };
+
 export type DoctorCheck = { id: string; status: "ok" | "info" | "warn" | "fail"; message: string; fix?: string; sha256?: Record<string, string> };
-export type DoctorReport = { version: string; root: string; healthy: boolean; counts: Record<"ok" | "info" | "warn" | "fail", number>; checks: DoctorCheck[] };
+export type DoctorReport = { version: string; root: string; healthy: boolean; counts: Record<"ok" | "info" | "warn" | "fail", number>;
+  /** `guarded`: a guard hook is in the settings (`files`) and hooks are not switched off. Whether the agent runs it cannot be read there. */
+  agents: { agent: AgentId; name: string; guarded: boolean; files: string[] }[]; checks: DoctorCheck[] };
 /** What `agentleisure-guard doctor --json` prints: hook settings, agentleisure.yaml, policy, guard files and journal. Read-only. */
 export function inspectSetup(options?: { root?: string; home?: string; env?: Record<string, string | undefined> }): DoctorReport;
 /** Runs `agentleisure-guard doctor` with these arguments. Exit codes: 0 done, 1 --strict found a warning or a failure, 2 wrong option. */
@@ -184,5 +198,28 @@ export function proveDone(input?: { claim?: string | null; diff?: string | null;
 /** The report as a SARIF 2.1.0 log: critical and high are errors, medium warnings, low notes. */
 export function proofSarif(report: ProofReport): Record<string, unknown>;
 export function renderProofMarkdown(report: ProofReport): string;
+/** The comment `agentleisure-guard pr-comment` writes, from one or both reports. The same reports give the same text. */
+export function renderPrComment(reports: { audit?: AuditReport | null; proof?: ProofReport | null }): string;
+/** Creates that comment on a pull request, or changes the one an earlier run wrote. Rejects when GitHub refuses or cannot be reached. */
+export function upsertComment(options: { repo: string; pr: string | number; body: string; token: string; author?: string | null; api?: string; fetch?: typeof fetch; timeoutMs?: number }): Promise<{ action: "created" | "updated" | "unchanged"; id: number; url: string | null }>;
+/** Runs `agentleisure-guard pr-comment`. Exit codes: 0 done, 1 --strict stopped it, 2 wrong option or report, 3 the comment could not be written. */
+export function runPrComment(argv?: string[], options?: { cwd?: string; env?: Record<string, string | undefined>; fetch?: typeof fetch; out?: (text: string) => unknown; err?: (text: string) => unknown }): Promise<0 | 1 | 2 | 3>;
 /** Runs `agentleisure-guard proof` with these arguments. Exit codes: 0 done, 1 --strict found something critical or high, 2 wrong option, no diff or no such file. */
 export function runProof(argv?: string[], options?: { cwd?: string; out?: (text: string) => unknown; err?: (text: string) => unknown }): Promise<0 | 1 | 2>;
+
+export type LicenseTier = "pro" | "team";
+export const LICENSE_TIERS: readonly LicenseTier[];
+/** `tier` is "free" whenever `valid` is false. `reason`: missing, malformed, no_public_key, bad_signature, not_yet_valid, expired; online also
+ *  revoked and unreachable. */
+export type LicenseResult = { valid: boolean; reason: string | null; tier: "free" | LicenseTier; seats: number; id: string | null; issuedAt: string | null; expiresAt: string | null };
+/** Checks a license key offline (Ed25519). `publicKey`: PEM, base64 of the SPKI DER, or a KeyObject; default AGENTLEISURE_LICENSE_PUBLIC_KEY.
+ *  Never throws. No function of this package needs a license. */
+export function verifyLicense(key: string | null | undefined, options?: { publicKey?: string | import("node:crypto").KeyObject; now?: number }): LicenseResult;
+/** Asks a server about a key. Sends the key to `endpoint` (https only; default agentleisure.com). Never throws. */
+export function verifyLicenseOnline(key: string | null | undefined, options?: { endpoint?: string; fetch?: typeof fetch; timeoutMs?: number }): Promise<LicenseResult>;
+/** AGENTLEISURE_LICENSE_KEY, checked offline. Without a key: valid false, reason "missing", tier "free". */
+export function licenseStatus(options?: { env?: Record<string, string | undefined>; now?: number }): LicenseResult;
+/** Issues a key with an Ed25519 private key, which the package does not have. Throws a TypeError on fields that do not fit. */
+export function signLicense(license: { id: string; tier: LicenseTier; seats?: number; expiresAt: string | number | Date; issuedAt?: string | number | Date }, privateKey: import("node:crypto").KeyLike): string;
+/** Runs `agentleisure-guard license`. Exit codes: 0 valid, or status without a key; 1 not valid; 2 wrong option. */
+export function runLicense(argv?: string[], options?: { env?: Record<string, string | undefined>; now?: number; fetch?: typeof fetch; out?: (text: string) => unknown; err?: (text: string) => unknown }): Promise<0 | 1 | 2>;

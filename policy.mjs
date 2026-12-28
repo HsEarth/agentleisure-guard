@@ -3,7 +3,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, resolve, sep } from "node:path";
-import { DEFAULT_SCRATCH_DIRS, DEFAULT_TEST_RUNNERS, boundaryRules, scanText, shellWriteBreach, spendAmount, staleAction, vaultRefusal } from "./agent-guard.mjs";
+import { DEFAULT_SCRATCH_DIRS, DEFAULT_TEST_RUNNERS, REDACTIONS, boundaryRules, scanText, shellWriteBreach, spendAmount, staleAction, vaultRefusal } from "./agent-guard.mjs";
 
 export const POLICY_FILE = "agentleisure.policy.json";
 
@@ -29,7 +29,7 @@ const LIST_FIELDS = ["deny_tools", "ask_tools", "allow_tools", "protected_paths"
 const LIMIT_FIELDS = ["per_call_cap_usd", "perCallCapUsd", "action_ttl_sec", "actionTtlSec"];
 const WRITE_FIELDS = ["write_boundary", "writeBoundary"];
 const WRITE_KEYS = { enabled: "boolean", allow_test_runners: "list", allowTestRunners: "list", writable_scratch_dirs: "list", writableScratchDirs: "list", source_paths: "list", sourcePaths: "list" };
-const KNOWN = new Set(["$comment", "observe", "loop_limit", "remember_approval_minutes", ...LIST_FIELDS, ...LIMIT_FIELDS, ...WRITE_FIELDS]);
+const KNOWN = new Set(["$comment", "observe", "loop_limit", "remember_approval_minutes", "secret_redaction", ...LIST_FIELDS, ...LIMIT_FIELDS, ...WRITE_FIELDS]);
 const isTextList = value => Array.isArray(value) && value.every(item => typeof item === "string" && item.trim());
 
 // Validate a parsed policy. Returns { policy, errors }; unknown fields are errors so typos do not silently weaken rules.
@@ -44,6 +44,7 @@ export function validatePolicy(raw) {
   if (raw.observe !== undefined && typeof raw.observe !== "boolean") errors.push(`"observe" must be true or false`);
   for (const field of ["loop_limit", "remember_approval_minutes"])
     if (raw[field] !== undefined && (!Number.isInteger(raw[field]) || raw[field] < 0 || raw[field] > 1440)) errors.push(`"${field}" must be a whole number from 0 to 1440`);
+  if (raw.secret_redaction !== undefined && !REDACTIONS.includes(raw.secret_redaction)) errors.push(`"secret_redaction" must be ${REDACTIONS.map(style => `"${style}"`).join(" or ")}`);
   for (const field of LIMIT_FIELDS) if (raw[field] !== undefined && !(Number.isFinite(raw[field]) && raw[field] >= 0)) errors.push(`"${field}" must be a number, 0 or more`);
   for (const field of WRITE_FIELDS) {
     const value = raw[field];
@@ -144,6 +145,7 @@ export function describeRules(policy, { approver = false, observe = false } = {}
   if (rules.vault) lines.push(`- One call may spend at most $${rules.vault.maxPerCall}. Do not split a payment to get under it.`);
   if (rules.ttl) lines.push(`- An action created more than ${rules.ttl.maxAge / 1000} seconds ago is refused, and so is one past its expires_at.`);
   if (rules.writes) lines.push(`- Change files with the edit tools, not through the shell (python -c, sed -i, heredocs, redirects). The shell may write into: ${rules.writes.scratch.join(", ") || "nothing"}.`);
+  if (policy?.secret_redaction === "hmac") lines.push("- In the journal a secret is written as a tag such as [SECRET:a3f9c1]. The same tag means the same secret in this session; it is not the value.");
   if (observe) lines.push("- Observe mode is on: nothing is blocked yet, but every call that would be blocked is recorded.");
   lines.push(approver ? "- If you are unsure about the user's intent, call agentleisure_ask_human with a yes/no question." : "- If you are unsure about the user's intent, ask the user in the conversation.");
   return lines.join("\n");

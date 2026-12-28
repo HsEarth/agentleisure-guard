@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { trackReplay } from "./context.mjs";
 
 // $ per 1M tokens, Anthropic first-party rates (cached 2026-11-03). Cache writes are 1.25x input (5 min) and 2x input
 // (1 h); cache reads are 0.1x input unless the model lists its own rate. Longest matching prefix wins.
@@ -194,6 +195,11 @@ export class Ledger {
       bucket[key].usd += usd ?? 0; bucket[key].calls += 1; bucket[key].tokens += tokens ?? 0;
     }
     this.save();
+  }
+  // Context replay of one call and of the session so far (context.mjs). null without usage. add() writes it to disk.
+  replay(session, model, usage) {
+    const entry = this.state.sessions[session] ??= { usd: 0, calls: 0, tokens: 0 };
+    return trackReplay(entry.replay ??= {}, model, usage);
   }
   // Consecutive identical upstream errors for a session (429/5xx storms).
   error(session, signature) {

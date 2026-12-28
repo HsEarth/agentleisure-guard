@@ -1,0 +1,73 @@
+# Runs `agentleisure-guard audit` and `agentleisure-guard proof` on a pull request and keeps one comment up to date.
+# The code is the one in this folder: nothing is installed or downloaded. Needs Node 20 or later, git and bash, which GitHub's runners have.
+#
+#   on: pull_request
+#   permissions: { contents: read, pull-requests: write }
+#   steps:
+#     - uses: actions/checkout@v4
+#       with: { fetch-depth: 0 }
+#     - uses: HsEarth/agentleisure-guard@<commit>
+name: AgentLeisure Guard
+description: Checks the files your AI agent obeys and whether the pull request description fits the diff. One comment, updated on every push.
+author: HsEarth
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  strict:
+    description: "true: fail the job on a critical or high finding, or when a config file could not be checked"
+    default: "false"
+  comment:
+    description: "true: write the result as a comment on the pull request. false: only into the summary of the run and the log"
+    default: "true"
+  claim:
+    description: What the agent says it did. Default is the description of the pull request
+    default: ""
+  test-exit:
+    description: The exit code of a test run you made earlier in the job. Without it, "all tests pass" stays unproven
+    default: ""
+  path:
+    description: The folder whose agent config files are checked, relative to the repository
+    default: "."
+  github-token:
+    description: Used only for the comment. Needs pull-requests write
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    # Every value goes through the environment: text from a pull request must never become part of the script.
+    - name: Audit and proof
+      shell: bash
+      env:
+        GUARD_STRICT: ${{ inputs.strict }}
+        GUARD_COMMENT: ${{ inputs.comment }}
+        GUARD_CLAIM: ${{ inputs.claim || github.event.pull_request.body }}
+        GUARD_TEST_EXIT: ${{ inputs.test-exit }}
+        GUARD_PATH: ${{ inputs.path }}
+        GUARD_BASE: ${{ github.event.pull_request.base.sha }}
+        GUARD_ACTION: ${{ github.action_path }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        if [ -z "$GUARD_BASE" ]; then echo "::error::AgentLeisure Guard needs the pull_request event."; exit 2; fi
+        if ! git cat-file -e "$GUARD_BASE^{commit}" 2>/dev/null; then echo "::error::The base commit is not here. Set fetch-depth: 0 in actions/checkout."; exit 2; fi
+        guard="$GUARD_ACTION/cli.mjs"
+        work="$(mktemp -d "$RUNNER_TEMP/agentleisure-guard.XXXXXX")"
+
+        node "$guard" audit "$GUARD_PATH" --json > "$work/audit.json"
+
+        printf '%s' "$GUARD_CLAIM" > "$work/claim.txt"
+        git diff --no-ext-diff --no-textconv --no-color "$GUARD_BASE...HEAD" > "$work/change.diff"
+        set -- --diff "$work/change.diff" --claim-file "$work/claim.txt" --json
+        if [ -n "$GUARD_TEST_EXIT" ]; then set -- "$@" --test-exit "$GUARD_TEST_EXIT"; fi
+        node "$guard" proof "$@" > "$work/proof.json"
+
+        set -- --audit "$work/audit.json" --proof "$work/proof.json"
+        if [ "$GUARD_STRICT" = "true" ]; then set -- "$@" --strict; fi
+        if [ "$GUARD_COMMENT" = "true" ]; then
+          node "$guard" pr-comment "$@"
+        else
+          node "$guard" pr-comment "$@" --dry-run | tee -a "$GITHUB_STEP_SUMMARY"
+        fi

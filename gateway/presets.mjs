@@ -45,6 +45,39 @@ export function parseYaml(source) {
   return block(0) ?? {};
 }
 
+/** Lines that the small YAML reader of the guard would skip or misread: [{ line, why }]. The text of the line is not repeated. */
+export function lintYaml(source) {
+  const problems = []; const open = []; // the maps around this line: { indent, keys, value }
+  String(source).split(/\r?\n/).forEach((raw, index) => {
+    const text = raw.replace(/^\uFEFF/, "").replace(/\s+#.*$/, "").replace(/^#.*$/, "");
+    if (!text.trim()) return;
+    const say = why => problems.push({ line: index + 1, why });
+    if (/^\s*\t/.test(text)) return say("is indented with a tab");
+    let indent = text.length - text.trimStart().length; let own = text.trim();
+    while (open.length && open[open.length - 1].indent > indent) open.pop();
+    if (own === "-" || own.startsWith("- ")) {
+      if (own === "-") return say("is an empty list item");
+      const item = own.slice(2).trim();
+      if (!/^[\w.-]+:(\s|$)/.test(item)) return lintValue(item, say);
+      indent += 2; own = item; open.push({ indent, keys: new Set(), value: false }); // every item is a map of its own
+    }
+    const pair = /^([\w.-]+):(?:\s+(.*))?$/.exec(own);
+    if (!pair) return say("is not \"key: value\" or \"- item\"");
+    let level = open[open.length - 1];
+    if (!level || level.indent < indent) { if (level?.value) return say("is indented under a key that already has a value"); level = { indent, keys: new Set(), value: false }; open.push(level); }
+    if (level.keys.has(pair[1])) say(`repeats the key ${pair[1]}`);
+    level.keys.add(pair[1]); level.value = Boolean(pair[2]);
+    lintValue(pair[2] ?? "", say);
+  });
+  return problems;
+}
+function lintValue(text, say) {
+  if (/^\[/.test(text) && !/\]$/.test(text)) say("starts a list that does not end on the same line");
+  else if (/^\{/.test(text)) say("has an inline { } map, which the guard does not read");
+  else if (/^[|>][+-]?$/.test(text)) say("starts a block of text, which the guard does not read");
+  else if (/^["']/.test(text) && !/^(["']).*\1$/.test(text)) say("has a quote that is not closed");
+}
+
 // ---------- presets: `agentleisure-guard init --preset <name>` writes one as agentleisure.yaml ----------
 const deepFreeze = value => { if (value && typeof value === "object") { Object.values(value).forEach(deepFreeze); Object.freeze(value); } return value; };
 export const PRESETS = deepFreeze({

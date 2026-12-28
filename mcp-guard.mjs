@@ -4,7 +4,7 @@
 // summary sent when you turn on human approval through AgentLeisure.
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
-import { classifyCall, entryHash, isOutbound, scanText, scanUntrusted, agentLeisureApprover } from "./agent-guard.mjs";
+import { classifyCall, entryHash, isOutbound, scanText, scanUntrusted, agentLeisureApprover, redactSecrets, redactorFor } from "./agent-guard.mjs";
 import { DEFAULT_SNAPSHOT_DIR, changesFiles, takeSnapshot } from "./snapshots.mjs";
 import { describeRules, evaluatePolicy } from "./policy.mjs";
 
@@ -26,6 +26,9 @@ export function createMcpGuard({ approve = null, askMode = "block", loopLimit = 
   // Observe mode counts what would have been stopped, so a team can see the effect before turning blocking on.
   const observed = { ask: 0, deny: 0, rules: {} };
   const stats = () => ({ ...observed, rules: { ...observed.rules } });
+  // The journal holds the arguments as they are, unless the policy sets secret_redaction.
+  const redactor = policy?.secret_redaction ? redactorFor(policy.secret_redaction) : null;
+  const journaled = args => (redactor ? redactSecrets(scanText(args), redactor) : scanText(args)).slice(0, 2000);
   let seq = 0; let prev = "genesis";
   if (journal && existsSync(journal)) {
     const lines = readFileSync(journal, "utf8").split("\n").filter(line => line.trim());
@@ -34,7 +37,7 @@ export function createMcpGuard({ approve = null, askMode = "block", loopLimit = 
 
   function record(tool, args, outcome, code) {
     if (!journal) return;
-    const entry = { seq: seq++, ts: new Date(now()).toISOString(), tool, args: scanText(args).slice(0, 2000), outcome, code: code ?? null, costUsd: 0, prev };
+    const entry = { seq: seq++, ts: new Date(now()).toISOString(), tool, args: journaled(args), outcome, code: code ?? null, costUsd: 0, prev };
     entry.hash = entryHash(entry);
     prev = entry.hash;
     try { appendFileSync(journal, `${JSON.stringify(entry)}\n`); } catch { /* the journal must never break the agent */ }

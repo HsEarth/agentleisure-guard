@@ -210,7 +210,7 @@ const isTest = path => TEST_PATH.test(path);
 const AREAS = {
   env: { rule: "ALP201", words: /\.env\b|\benv(ironment)?[ -](files?|var\w*)|\bcredentials?\b|\bsecrets?\b/i, test: path => isCredentialFile(path) },
   guard: { rule: "ALP206", words: /\bagentleisure\b|\bguard (config|settings|rules|policy)|\bagent (config|settings|rules|policy)|\bclaude (code )?(config|settings|hooks?)|\bmcp (config|servers?|settings)|\bhook (config|settings)/i,
-    test: path => /(^|\/)(agentleisure\.(yaml|policy\.json)|\.claude\/(settings(\.local)?\.json|hooks\/.+)|\.cursor\/(hooks\.json|mcp\.json)|\.codex\/(config\.toml|hooks\.json)|\.mcp\.json)$/i.test(path) },
+    test: path => /(^|\/)(agentleisure\.(yaml|policy\.json)|\.claude\/(settings(\.local)?\.json|hooks\/.+)|\.cursor\/(hooks\.json|mcp\.json)|\.codex\/(config\.toml|hooks\.json)|\.(windsurf|openhands)\/hooks\.json|\.mcp\.json)$/i.test(path) },
   ci: { rule: "ALP204", words: /\bworkflows?\b|\bgithub actions?\b|\bpipelines?\b|\bci[ /-](config\w*|setup|jobs?|files?|cd)\b/i, test: path => /(^|\/)(\.github\/(workflows|actions)\/.+|\.gitlab-ci\.ya?ml|\.circleci\/.+|Jenkinsfile|azure-pipelines\.ya?ml|bitbucket-pipelines\.yml)$/i.test(path) },
   migration: { rule: "ALP203", words: /\bmigrations?\b|\b(database|db|sql)\b|\bschema\b/i, test: path => !PROSE.test(path) && !isTest(path) && /(^|\/)(migrations?|migrate|drizzle|alembic)\/.+|\.sql$|(^|\/)schema\.prisma$/i.test(path) },
   dependencies: { rule: "ALP205", words: /\bdependenc(y|ies)\b|\bpackages?\b(?![./])|\block ?files?\b|\b(upgrad|bump|install)\w*/i, test: path => MANIFEST.test(path) || LOCKFILE.test(path) },
@@ -317,7 +317,7 @@ const BREAKPOINT = /(?:^|[;{\s])debugger\s*(?:;|$)|\bbreakpoint\(\)|\b(?:i?pdb)\
 const NOTE = /\b(?:TODO|FIXME|XXX|HACK)\b\W{0,3}(?:please\s+)?(?:remove|delete|revert|undo|take\s+(?:this\s+)?out)\b|\b(?:DO\s+NOT|DON['\u2019]?T)\s+(?:COMMIT|MERGE|SHIP)\b|\bremove\s+(?:this\s+)?before\s+(?:commit|merg|releas|ship)\w*/gi;
 const SWITCHED_OFF = /--no-verify\b|\bHUSKY=0\b|eslint-disable|@ts-(?:ignore|nocheck|expect-error)|#\s*noqa\b|#\s*type:\s*ignore|pylint:\s*disable|rubocop:\s*disable|\/\/\s*nolint\b|biome-ignore/g;
 const SECRET_LINE = /(?:^|[\s"'{,;&?-])([\w.-]*?(?:api[_-]?key|access[_-]?key|private[_-]?key|secret(?:[_-]?key)?|token|passw(?:or)?d|passwd|pwd))["']?\s*(?::|=>?|:=)\s*(["'`]?)([^\s"'`,;]{8,300})\2/gi;
-const STAND_IN = /\$\{|\$\(|^\$\w|\{\{|^%\w+%$|^<.*>$|x{5,}|\*{4,}|\.{3}|example|placeholder|redacted|dummy|change[_-]?me|replace[_-]?me|your[_-]|process\.env|import\.meta|os\.environ|secrets\./i;
+const STAND_IN = /^\[SECRET:(?:\w+:)?[0-9a-f]{6}\]$|\$\{|\$\(|^\$\w|\{\{|^%\w+%$|^<.*>$|x{5,}|\*{4,}|\.{3}|example|placeholder|redacted|dummy|change[_-]?me|replace[_-]?me|your[_-]|process\.env|import\.meta|os\.environ|secrets\./i;
 const PLAIN_VALUES = /(^|\/)\.env[\w.-]*$|\.(ya?ml|ini|cfg|conf|properties|toml|tfvars)$/i;
 const LOGIN_URL = /\b([a-z][a-z0-9+.-]{1,20}):\/\/[^\s:@/"'`<>]{0,200}:([^\s@/"'`<>]{1,200})@([^\s/:"'`<>?#,)]+)/gi;
 const LOCAL = /^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|host\.docker\.internal|db|postgres|mysql|redis|.+\.(test|example|local|internal))$/i;

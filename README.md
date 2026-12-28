@@ -1,5 +1,9 @@
 # agentleisure-guard
 
+[![npm version](https://img.shields.io/npm/v/agentleisure-guard.svg)](https://www.npmjs.com/package/agentleisure-guard)
+[![SLSA provenance](https://img.shields.io/badge/SLSA-provenance%20v1-2f5bea.svg)](https://www.npmjs.com/package/agentleisure-guard#provenance)
+[![Socket.dev](https://socket.dev/api/badge/npm/package/agentleisure-guard)](https://socket.dev/npm/package/agentleisure-guard)
+
 Hard limits for AI agent tools, enforced in code instead of the prompt. Node 20+.
 
 **0 dependencies · 0 install scripts.** Installs cleanly under npm v12 defaults, with nothing to approve in `allowScripts`.
@@ -30,6 +34,46 @@ Read-only checks of what an AI coding agent on this machine could use: hosting a
 
 The fix adds deny rules and a PreToolUse hook, `npx -y agentleisure-guard hook`, which applies the guard rules locally: destructive commands ask first, secret uploads are refused.
 
+## One command for each agent
+
+```sh
+npx agentleisure-guard init --agent claude         # or cursor, codex, windsurf, openhands
+npx agentleisure-guard init --agent cursor,codex   # several
+npx agentleisure-guard init --agent all            # all five; add --preset sandbox-lockdown to write agentleisure.yaml too
+npx agentleisure-guard doctor                      # which of the five have the guard, and with which gaps
+```
+
+Ships with npm 0.8.4. It puts the guard hook into the settings of this project:
+
+| Agent | File | What reaches the hook | A risky call |
+| --- | --- | --- | --- |
+| Claude Code | `.claude/settings.json` | shell, file reads and edits, WebFetch, MCP | becomes a question |
+| Cursor | `.cursor/hooks.json` | shell, file reads, writes and deletions, MCP | is refused |
+| Codex | `.codex/hooks.json` | shell, `apply_patch`, MCP | is refused |
+| Windsurf | `.windsurf/hooks.json` | shell, file reads and edits, MCP | is refused |
+| OpenHands | `.openhands/hooks.json` | every tool | is refused |
+
+**Why refused and not asked.** Codex reports "ask" from a hook as unsupported and runs the call. Cursor lets it through in several modes. Windsurf and OpenHands have no such answer. So for these four a question becomes a refusal with the reason, and you run the command yourself. With the Approval Gate below it goes to Telegram first.
+
+Your other settings and hooks stay in the file; it is written again with two spaces of indentation. A second run changes nothing. If there is a guard hook with other settings, the file is left alone and the exit code is 1; `--force` replaces the guard's own entries and nothing else. A file that is not valid JSON is never overwritten. Exit codes: 0 done, 1 a file was left alone, 2 wrong option.
+
+**What to know.**
+
+- Codex skips new hooks until you trust them: open `/hooks` in Codex.
+- `.windsurf/hooks.json` is the format of Cascade in Windsurf. Windsurf's documentation now leads to Devin, whose own format (`.devin/`) this command does not write.
+- The formats follow the documentation of each agent in December 2026 and are tested against events built from it, not inside the five programs. After installing, make a harmless call and look at `npx agentleisure-guard report`: if the call is not there, the hook does not run.
+- An event the hook cannot read is refused, not waved through. If the hook itself cannot start, for example without a network for `npx`, these agents run the call.
+- The check at the end of a turn (are the tests really green) is for Claude Code and Codex.
+
+### По-русски: одна команда для каждого агента
+
+`npx agentleisure-guard init --agent all` добавляет хук защиты в настройки проекта для Claude Code, Cursor, Codex, Windsurf и OpenHands. Вместо `all` можно назвать одного агента или несколько через запятую: `--agent cursor,codex`. Команда входит в npm 0.8.4.
+
+- Остальные настройки и хуки сохраняются, повторный запуск ничего не меняет. Если хук защиты уже есть, но с другими настройками, файл остаётся как был; заменить запись защиты можно с `--force`.
+- Claude Code о рискованном вызове спросит вас. Остальные четыре агента на вопрос хука надёжно не останавливаются, поэтому там такой вызов отклоняется с объяснением.
+- Codex не запускает новые хуки, пока вы не подтвердите их: откройте `/hooks` в Codex.
+- `npx agentleisure-guard doctor` покажет, у каких агентов защита включена. Затем сделайте безобидный вызов и проверьте, что он появился в `npx agentleisure-guard report`.
+
 ## Doctor: is the guard switched on?
 
 ```sh
@@ -40,7 +84,7 @@ npx agentleisure-guard doctor --strict --json  # for CI: exit code 1 on any warn
 
 Since npm 0.8.1. It reads, and changes nothing:
 
-- **hooks**: `.claude/settings.json`, `.claude/settings.local.json`, `.cursor/hooks.json`, `.codex/hooks.json` and `.codex/config.toml`, in the project and in your home folder: is the guard hook there, does its matcher cover shell commands, edits and `mcp__.*`, are hooks switched off;
+- **hooks**: `.claude/settings.json`, `.claude/settings.local.json`, `.cursor/hooks.json`, `.codex/hooks.json` and `.codex/config.toml`, in the project and in your home folder: is the guard hook there, does its matcher cover shell commands, edits and `mcp__.*`, are hooks switched off. Since npm 0.8.4: also Windsurf and OpenHands, a list `agents` in `--json`, and a warning when Codex would run a call the hook only asked about;
 - **`agentleisure.yaml`**: lines the guard cannot read, unknown settings, the preset, and what `anti_tamper`, `egress`, `sql_guard` and `secret_guard` do with these settings; `agentleisure.policy.json`, if there is one;
 - **the guard**: are all its files there, do the rules give the expected answers to a few test calls, does the project hold another version of them. `--json` has the SHA-256 of the two main files;
 - **the journal**: can it be written. It is not created or opened.
@@ -138,6 +182,67 @@ The severity is the usual one; single findings differ. **VERIFIED**: at least on
 Exit codes: 0 done, **also with findings**; 1 with `--strict` on a critical or high finding; 2 wrong option, no diff or no such file.
 
 **What it cannot tell.** Whether the code is right. It understands common English phrases; other statements are not checked, and one can be misread. The hook's journal shows that a test command was started, not how it ended. Secrets without a known shape or a telling name are not found, and login, payment and migration files are recognised by their names.
+
+## Audit and proof on every pull request
+
+A GitHub Action that runs both and keeps **one** comment on the pull request up to date. Save this as `.github/workflows/agentleisure-guard.yml`:
+
+```yaml
+name: AgentLeisure Guard
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: agentleisure-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0              # the diff needs the base commit
+          persist-credentials: false
+      - uses: HsEarth/agentleisure-guard@main   # better: the full commit SHA of a release
+        with:
+          strict: true                # fail on a critical or high finding; default: false, only report
+```
+
+Ships with npm 0.8.4. The action runs the code of its own repository: it installs nothing and downloads no package. The description of the pull request is the claim that `proof` compares with the diff.
+
+| Input | Default | What |
+| --- | --- | --- |
+| `strict` | `false` | fail the job on a critical or high finding, or when a config file could not be checked |
+| `comment` | `true` | `false`: only the summary of the run and the log |
+| `claim` | the description | another text to compare with the diff |
+| `test-exit` | none | the exit code of a test run earlier in the job; without it "all tests pass" stays unproven |
+| `path` | `.` | the folder whose agent files are audited |
+| `github-token` | the workflow's | used only for the comment |
+
+Without the action, or on another CI:
+
+```sh
+agentleisure-guard audit --json > audit.json
+agentleisure-guard proof --diff change.diff --claim-file claim.txt --json > proof.json
+agentleisure-guard pr-comment --audit audit.json --proof proof.json --strict   # --dry-run prints the comment
+```
+
+`pr-comment` starts no program and sends the comment to the GitHub API, nothing else. It changes only a comment that starts with its marker and was written by a bot (`--author <login>` for a personal token). Exit codes: 0 done; 1 `--strict` stopped it; 2 wrong option or unreadable report; 3 the comment could not be written.
+
+**What to know.** A pull request from a fork gets no comment, because its token can only read; the result is in the summary of the run. Do not switch to `pull_request_target` for that: it gives strangers' changes a token that can write. The comment shows the ten most severe findings. A pull request can change the workflow itself, so require a review for `.github/`. For alerts in Code Scanning use `--sarif` of the two commands.
+
+### По-русски: проверка каждого pull request
+
+Сохраните файл выше как `.github/workflows/agentleisure-guard.yml`. На каждый pull request действие запускает `audit` (что написано в файлах, которым подчиняется агент) и `proof` (сходится ли описание pull request с изменениями) и пишет один комментарий, который потом обновляет.
+
+- Нужны права `contents: read` и `pull-requests: write`, а в `actions/checkout` параметр `fetch-depth: 0`.
+- С `strict: true`, как в этом файле, задача падает, если есть находка уровня critical или high или файл не удалось проверить. Без этой строки действие только сообщает.
+- Для pull request из форка комментария не будет: его токен умеет только читать. Результат останется в сводке запуска. Не переходите ради этого на `pull_request_target`.
+- Вместо `main` лучше указать полный SHA коммита. Действие входит в npm 0.8.4.
+- Проверка ищет известные признаки. Если находок нет, это не значит, что код правильный или безопасный.
 
 ## Crash-test your setup
 
@@ -238,7 +343,7 @@ In code: `secretSend({ tool, args })` returns `{ what, sure }` or `null`, `secre
 
 On by default in the hook, in every `mode`. A call that would change one of these files is put to a person (`ask`, kind `mandate`); with `--auto` it is refused, or sent to Telegram if you set up the Approval Gate:
 
-- hook settings: `.claude/settings.json`, `.claude/settings.local.json`, `.claude/hooks/`, everything in the project's `.cursor/` and `.codex/`, and the hook settings of all three in your home folder;
+- hook settings: `.claude/settings.json`, `.claude/settings.local.json`, `.claude/hooks/`, everything in the project's `.cursor/` and `.codex/`, `.windsurf/hooks.json` and `.openhands/hooks.json` (these two from npm 0.8.4), and the hook settings of all of them in your home folder;
 - the guard's config: `agentleisure.yaml`, `agentleisure.policy.json`, `~/.agentleisure/`;
 - the guard itself: the installed `agentleisure-guard` package, `agent-guard.mjs`, and any script named in a hook command;
 - the agent's rules: `CLAUDE.md`, `AGENTS.md`, `.mcp.json`.
@@ -271,6 +376,7 @@ A local proxy: requests and streamed answers pass through unchanged, and on the 
 - prices every call from its token usage (cache writes and reads, fast mode, long prompts) and keeps a session and a daily total;
 - notices loops: the same tool call or the same error several times in a row since your last message, or the API failing the same way again and again;
 - replaces secrets from your `.env` (and key-shaped strings) that are about to reach the model inside a request with stable labels such as `[secret:PAYMENTS_API_KEY]`: the same secret always gets the same label, so the agent can refer to it and the prompt cache is not disturbed (measured on 36 runs: no task broke, cost +0.5%);
+- measures context replay: how many tokens the session sends again for every token the model writes (see below);
 - writes one JSONL journal of calls and decisions, with keys masked.
 
 Every part has a mode: `observe` (journal only), `warn` (journal and a console warning) or `enforce` (a refusal in the provider's error format, or the masked request). New detectors start in warn so false alarms can be counted before anything is blocked; the top-level `mode` (default `warn`) applies to every part that does not set its own. Secrets masking has its own default, `enforce`, because it was measured first; set `secrets.mode: warn` to only count secrets.
@@ -284,12 +390,41 @@ budget:
   loop:
     repeats: 4        # the same tool call this many times in a row
     error_repeats: 4  # the same error this many times in a row
+  # max_context_replay_ratio: 100   # off by default; warns, never refuses
 secrets:
   mode: enforce       # the default: secrets in requests become stable labels; warn only counts them
+  redaction: label    # the default; hmac: salted tags such as [SECRET:a3f9c1], a new salt for every session
   read_mode: warn     # the hook: reading/printing .env and key files is recorded (enforce refuses it)
 ```
 
 Prices: Anthropic first-party rates; OpenAI standard-tier rates read from developers.openai.com on 2026-12-01. Prices change: put your own under `budget.prices` (`model-id: { input, output, cache_read }`, $ per 1M tokens). A model without a price is journaled as unpriced, never guessed.
+
+### Context replay: what a long session sends again
+
+Ships with npm 0.8.4. Every model call carries the whole history. The gateway writes two fields to the journal line of each call:
+
+- `replayRatio`: tokens sent again divided by tokens of output, for this call;
+- `contextBloat`: `prompt`, `replayed`, `fresh` and `output` tokens, `growth` against the previous prompt for the same model (0.25 is 25% longer, `null` for the first), `growingTurns` in a row, and `sessionRatio`, the ratio of the session so far.
+
+`agentleisure-guard report` adds them up as text, Markdown, JSON (`replayRatio`, `contextBloat`) and in the HTML page. It works from the token counts, so older journals are covered too.
+
+With `budget.max_context_replay_ratio` the gateway writes a `context-bloat` warning when the session goes over that ratio, and says how to go on in a new session with a shorter history: `agentleisure-guard defrag`. It is a warning in every mode, `enforce` included. There is no ratio that is right for everybody: look at the report of a few of your sessions, then choose.
+
+**How exact it is.** Cache reads are counted as sent again; the provider reports them. Without them the gateway estimates: a prompt that is not shorter than the previous one for the same model in the session is taken to contain it. Two conversations under one session id, such as subagents on the same model, can make that estimate too high. A high ratio is not waste as such: cached tokens are cheap, and the model may need the history.
+
+### Secret tags with a salt
+
+Ships with npm 0.8.4. The default labels name the `.env` variable or the start of the key, and the journal shows the first four characters of a key. `secrets.redaction: hmac` replaces both with tags:
+
+- `[SECRET:PAYMENTS_API_KEY:a3f9c1]` for a value from `.env`, `[SECRET:a3f9c1]` for a key-shaped string;
+- the six hex digits are the start of an HMAC-SHA256 of the secret with 32 random bytes as the key. In one session the same secret has the same tag, so the agent and you can tell two secrets apart. In another session it has another tag, and the two cannot be matched;
+- no character of the secret is in the tag.
+
+The gateway keeps the salt of each session in memory: after a restart the tags change, and the prompt cache starts over once. The hook is a new process for every call, so it keeps its salt in a file in the temp folder that is removed after about a week; tags of the hook and the gateway differ. Whoever can read that file can test guesses against the hook's tags.
+
+In code it is `createGuard({ secretRedaction: "hmac" })`, or `createSecretRedactor()` for your own logs. In `agentleisure.policy.json`, `"secret_redaction": "hmac"` (or `"label"`) covers the journal of the MCP gateway, which otherwise holds the arguments as they are.
+
+**What it does not do.** Only secrets that are recognised are replaced: values from `.env` (in requests), known key shapes and Bearer tokens (in the journal). The reason of a refusal still names the type of a key, such as `ghp_…`. A tag cannot be turned back into the secret, so the agent has to read the value where it is.
 
 ### Egress allowlist and goal-drift guardrails (hook, opt-in)
 
@@ -428,6 +563,7 @@ The session report shows:
 - what the agent did;
 - what was blocked or put to a person, and why;
 - spend by model;
+- the context replay ratio and how the prompts grew;
 - which test files changed;
 - signs of a fake green;
 - approval answers;
@@ -509,6 +645,7 @@ const guard = createGuard({
   budgetUsd: 5,
   maxFailures: 2,
   secretValues: [process.env.OPENAI_API_KEY],
+  secretRedaction: "hmac", // optional: [SECRET:a3f9c1] in the journal instead of [secret]
 });
 
 const runSql = guard.wrap("run_sql", realRunSql);
@@ -555,6 +692,7 @@ Arguments and results stay on your machine. Only the approval summary goes to Ag
   "ask_tools": ["send_email", "deploy"],
   "protected_paths": ["./.git", "./infra", "~/.ssh"],
   "allowed_hosts": ["api.github.com", "*.your-company.com"],
+  "secret_redaction": "hmac",
   "observe": false
 }
 ```
@@ -578,6 +716,34 @@ Arguments and results stay on your machine. Only the approval summary goes to Ag
 `--remember-approval 15` lets the exact same call through for 15 minutes after a human approved it, so you are not asked again for a retry. A different call still asks.
 
 Other commands: `agentleisure-guard check <tool> '<json>'` and `agentleisure-guard scan <file>`.
+
+## Team page and license keys
+
+Ships with npm 0.8.4. Everything in this package is free: no command, rule or check asks for a license key, and nothing changes when there is none. Pro and Team are hosted plans; a key raises the number of snapshots shown on the [team page](https://agentleisure.com/safety/team).
+
+The team page collects the results of several people and CI jobs, keeps one policy for all of them and sends alerts to Slack or Telegram. Send it what the commands print, with the agent key of the team's workspace in `AGENTLEISURE_KEY`:
+
+```sh
+npx agentleisure-guard report --summary --json | curl -fsS -X POST "https://agentleisure.com/api/team/snapshots?actor=ci&repo=owner/repo" \
+  -H "Authorization: Bearer $AGENTLEISURE_KEY" -H "content-type: application/json" --data-binary @-
+curl -fsS -H "Authorization: Bearer $AGENTLEISURE_KEY" "https://agentleisure.com/api/team/policy?format=yaml" -o agentleisure.yaml   # the shared policy
+```
+
+This sends the whole JSON; the server stores counts, times, the verdict and the digest and drops the rest. Whoever has the workspace key can change the shared policy, so do not give it to an agent.
+
+```sh
+npx agentleisure-guard license                    # the key in AGENTLEISURE_LICENSE_KEY; none means free mode, exit code 0
+npx agentleisure-guard license verify <key>       # offline, with the public key in AGENTLEISURE_LICENSE_PUBLIC_KEY
+npx agentleisure-guard license verify --online    # asks agentleisure.com, which also knows withdrawn keys; sends the key there
+```
+
+A key is `ALG1.<payload>.<signature>`: tier (`pro` or `team`), seats, id and expiry, signed with Ed25519. Exit codes: 0 valid, or no key; 1 not valid; 2 wrong option. In code: `verifyLicense(key, { publicKey })`, `verifyLicenseOnline(key)` and `licenseStatus()`; none of them throws. `doctor` shows a key when one is set, and never counts it as a problem.
+
+**What it cannot tell.** The offline check does not know withdrawn keys and trusts the public key it is given. The number of seats is written in the key and not enforced. Snapshots are what the sender says; a digest is not a signature.
+
+### По-русски: команда и лицензионный ключ
+
+Весь пакет бесплатен, и ни одна команда не требует ключа. Страница [команды](https://agentleisure.com/ru/safety/team) собирает отчёты и результаты Proof of Done, хранит одну политику на всех и шлёт оповещения в Slack или Telegram. Ключ Pro или Team увеличивает только число показываемых там снимков. `agentleisure-guard license verify <ключ>` проверяет ключ без сети, `--online` спрашивает agentleisure.com. Ключ пространства не давайте агенту: с ним можно изменить общую политику.
 
 ## Hosted Guard API
 

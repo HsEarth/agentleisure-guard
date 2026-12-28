@@ -261,7 +261,7 @@ function permissions(tree, add) {
 }
 
 // ---------- MCP servers ----------
-const PLACEHOLDER = /\$\{|^\$\w|\{\{|^%\w+%$|^<.*>$|x{5,}|\*{5,}|example|placeholder|redacted|dummy|change[_-]?me|replace[_-]?me|your[_-]/i;
+const PLACEHOLDER = /^\[SECRET:(?:\w+:)?[0-9a-f]{6}\]$|\$\{|^\$\w|\{\{|^%\w+%$|^<.*>$|x{5,}|\*{5,}|example|placeholder|redacted|dummy|change[_-]?me|replace[_-]?me|your[_-]/i;
 const LOCAL = /^(localhost|.+\.localhost|127(\.\d{1,3}){3}|0\.0\.0\.0|\[?::1\]?|host\.docker\.internal)$/i;
 const urlOf = text => { try { return new URL(text); } catch { return null; } };
 

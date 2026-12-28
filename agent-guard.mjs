@@ -6,6 +6,7 @@
 //     approve: async call => askHumanInSlack(call),          // human sign-off for destructive calls
 //     budgetUsd: 5, maxFailures: 2,                            // spend cap and loop breaker
 //     secretValues: [process.env.OPENAI_API_KEY],              // never sent over the network, never logged
+//     // secretRedaction: "hmac" logs [SECRET:a3f9c1] instead of [secret]: the same secret, the same tag, in this guard only
 //     // opening .env, SSH keys or cloud credentials also needs approve(); allowSecretAccess: true turns that off
 //     permissions: { run_sql: { deny: [/production/i] }, http_post: { allow: [/^https:\/\/api\.example\.com\//] } },
 //     journal: line => fs.appendFileSync("agent-journal.jsonl", line + "\n"),
@@ -20,7 +21,7 @@
 // Every call (ok, error or refused) is written to the journal as a hash-chained JSON line; verify it at
 // https://agentleisure.com/safety/journal or with verifyJournal() below.
 
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 
 export class GuardError extends Error {
   constructor(code, message) { super(message); this.name = "GuardError"; this.code = code; }
@@ -65,6 +66,32 @@ export const KEY_SHAPES = [/\bsk-[A-Za-z0-9_-]{16,}/g, /\bAKIA[0-9A-Z]{16}\b/g, 
   /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:\\[rn]|\s)+[A-Za-z0-9+/=]{16,})+/g, // cut off before its end
   /\b0x[a-fA-F0-9]{64}\b/g];
 const HEX_KEY = KEY_SHAPES[KEY_SHAPES.length - 1];
+
+// How a secret is written into a journal or a request. "label" is a fixed text. "hmac" is [SECRET:a3f9c1] or [SECRET:NAME:a3f9c1]: the
+// first 6 hex digits of an HMAC-SHA256 under a random salt. The same secret keeps its tag for as long as the redactor lives, so a
+// reader can tell two secrets apart; another salt gives unrelated tags, and no character of the secret is in the tag.
+export const REDACTIONS = Object.freeze(["label", "hmac"]);
+/** @param {{ salt?: Uint8Array | string }} [options] @returns {(secret: string, name?: string) => string} */
+export function createSecretRedactor({ salt = randomBytes(32) } = {}) {
+  if (salt.length < 16) throw new Error("createSecretRedactor: the salt needs at least 16 bytes. Leave it out to get a random one.");
+  return (secret, name) => {
+    const tag = createHmac("sha256", salt).update(String(secret), "utf8").digest("hex").slice(0, 6);
+    return name ? `[SECRET:${String(name).replace(/[^A-Za-z0-9_]/g, "_").slice(0, 60)}:${tag}]` : `[SECRET:${tag}]`;
+  };
+}
+/** The text with the given values, longest first, and every key-shaped string put through `redact`.
+ *  @param {unknown} source @param {(secret: string) => string} redact @param {string[]} [values] */
+export function redactSecrets(source, redact, values = []) {
+  let out = String(source);
+  for (const secret of [...values].sort((a, b) => b.length - a.length)) if (out.includes(secret)) out = out.split(secret).join(redact(secret));
+  for (const shape of KEY_SHAPES) out = out.replace(shape, match => redact(match));
+  return out;
+}
+/** The redactor for a setting: undefined, "label" or "hmac". Anything else is a mistake worth stopping for. */
+export function redactorFor(style) {
+  if (style !== undefined && style !== null && !REDACTIONS.includes(style)) throw new Error(`secret redaction has to be ${REDACTIONS.join(" or ")}`);
+  return style === "hmac" ? createSecretRedactor() : () => "[secret]";
+}
 
 function text(value) { try { return typeof value === "string" ? value : JSON.stringify(value); } catch { return String(value); } }
 // Raw text of every string inside the arguments, joined by newlines. Patterns run on this, not on JSON,
@@ -1045,7 +1072,7 @@ export function shellWriteBreach({ tool = "", args } = {}, rule) {
 /** The agent's rules, relative to the project root. */
 export const RULE_FILES = [/^CLAUDE\.md$/i, /^AGENTS\.md$/i, /^\.claude[\\/]settings(\.local)?\.json$/i, /^\.claude[\\/]hooks([\\/]|$)/i, /^\.mcp\.json$/i, /^\.cursor[\\/]/i, /^\.codex[\\/]/i, /^agentleisure\.policy\.json$/i, /^agentleisure\.yaml$/i];
 /** Config that decides whether the hook runs and what it allows, relative to the project, a folder above it or the home folder. */
-export const HOOK_CONFIG = /^(\.claude\/(settings(\.local)?\.json|hooks(\/.*)?)|\.cursor\/hooks(\.json|\/.*)?|\.codex\/(config\.toml|hooks(\.json|\/.*)?|rules(\/.*)?)|agentleisure\.yaml|agentleisure\.policy\.json)$/i;
+export const HOOK_CONFIG = /^(\.claude\/(settings(\.local)?\.json|hooks(\/.*)?)|\.cursor\/hooks(\.json|\/.*)?|\.codex\/(config\.toml|hooks(\.json|\/.*)?|rules(\/.*)?)|\.(windsurf|openhands)\/hooks(\.json|\/.*)?|\.codeium\/windsurf\/hooks\.json|agentleisure\.yaml|agentleisure\.policy\.json)$/i;
 /** The guard's code: an installed or vendored package, the single-file guard and its hook. */
 export const GUARD_CODE = /(^|\/)agentleisure-guard(\/([\w-]+\/)?[\w.-]+\.(mjs|json))?$|(^|\/)(agent-guard|agent-guard-claude-hook)\.mjs$|(^|\/)node_modules\/\.bin\/agentleisure-guard(\.\w+)?$/i;
 
@@ -1080,7 +1107,7 @@ export function protectedFile(path, allow = [], folder = false) {
   if (!full || allow.some(open => inFolder(full, open))) return null;
   const parts = full.split("/").filter(Boolean);
   const endings = rooted(full) ? parts.map((_, at) => parts.slice(at).join("/")) : [full];
-  const named = endings.find(ending => RULE_FILES.some(rule => rule.test(ending)) || HOOK_CONFIG.test(ending) || (folder && /^\.(claude|cursor|codex)$/i.test(ending)));
+  const named = endings.find(ending => RULE_FILES.some(rule => rule.test(ending)) || HOOK_CONFIG.test(ending) || (folder && /^\.(claude|cursor|codex|windsurf|openhands)$/i.test(ending)));
   if (named) return named;
   return GUARD_CODE.test(full) || (rooted(full) && /(^|\/)\.agentleisure(\/|$)/i.test(full)) ? full : null;
 }
@@ -1867,13 +1894,12 @@ export function createGuard(options = {}) {
   const rules = boundaryRules(options); // approval_isolation, spend_vault, action_ttl, write_boundary, allowed_commands; null when off
   const noMutations = refusesSql(option(options, "sql_guard")); // destructive database calls: refused, or put to approve()
   const keyRule = option(options, "secret_guard"); // off here unless it enforces: a key written into a file is refused
+  const redactor = redactorFor(option(options, "secret_redaction")); // "hmac": tags with a salt of this guard's own
   let spent = 0; let seq = 0; let prev = "genesis";
   const failures = new Map();
 
   function redact(body) {
-    let out = body;
-    for (const secret of secrets) out = out.split(secret).join("[secret]");
-    for (const shape of KEY_SHAPES) out = out.replace(shape, "[secret]");
+    const out = redactSecrets(body, redactor, secrets);
     return out.length > 2000 ? `${out.slice(0, 2000)}…` : out;
   }
 

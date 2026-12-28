@@ -1,7 +1,9 @@
 import type { ChildProcess } from "node:child_process";
 
 export type Policy = { observe?: boolean; deny_tools?: string[]; ask_tools?: string[]; allow_tools?: string[]; protected_paths?: string[];
-  allowed_hosts?: string[]; loop_limit?: number; remember_approval_minutes?: number };
+  allowed_hosts?: string[]; loop_limit?: number; remember_approval_minutes?: number;
+  /** Secrets in the journal's arguments: "label" writes [secret], "hmac" a tag such as [SECRET:a3f9c1] with a salt of this session. Without it they are written as they are. */
+  secret_redaction?: "label" | "hmac" };
 export const POLICY_TOOL: { name: "agentleisure_policy"; description: string; inputSchema: object };
 export const ASK_TOOL: { name: "agentleisure_ask_human"; description: string; inputSchema: object };
 

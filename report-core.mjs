@@ -2,6 +2,7 @@
 // `agentleisure-guard report` (report.mjs) prints them, and agentleisure.com/safety/journal runs this same file in the browser.
 import { createHash } from "node:crypto";
 import { DATABASE_RULES, isMcpTool } from "./agent-guard.mjs";
+import { bloatLines, contextBloat } from "./gateway/context.mjs";
 import { mask } from "./gateway/mask.mjs";
 
 export const timeOf = entry => (typeof entry?.t === "number" ? entry.t : Date.parse(entry?.t ?? "") || 0);
@@ -35,10 +36,13 @@ function decisionOf(entry) {
 }
 
 // The journal masks key-shaped strings. A summary is made to be passed on, so passwords in addresses, assignments and flags go too.
-const scrub = text => text.replace(/\b([a-z][a-z0-9+.-]*:\/\/[^\s:@/]*):[^\s@/]+@/gi, "$1:[masked]@")
-  .replace(/\b(\w*(?:password|passwd|pwd|secret|token|api_?key|private_?key|credentials?))(["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s"'&;,)}]+)/gi, "$1$2[masked]")
-  .replace(/(--?(?:password|passwd|pass|token|secret|api-?key)\s+)("[^"]*"|'[^']*'|[^\s"'-][^\s"']*)/gi, "$1[masked]")
-  .replace(/\b((?:mysql|mariadb)\b[^|;&]*?\s-p)(?=[^\s])("[^"]*"|'[^']*'|[^\s"']+)/gi, "$1[masked]");
+// A tag of secrets.redaction: hmac holds nothing of the secret, so it stays: it tells which calls had the same one.
+const TAG = /^["']?\[SECRET:(?:\w+:)?[0-9a-f]{6}\]["']?$/;
+const hide = (match, before, value) => (value === undefined || TAG.test(value) ? match : `${before}[masked]`);
+const scrub = text => text.replace(/\b([a-z][a-z0-9+.-]*:\/\/[^\s:@/]*:)([^\s@/]+)(?=@)/gi, hide)
+  .replace(/\[SECRET:(?:\w+:)?[0-9a-f]{6}\]|\b(\w*(?:password|passwd|pwd|secret|token|api_?key|private_?key|credentials?)["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s"'&;,)}]+)/gi, hide)
+  .replace(/(--?(?:password|passwd|pass|token|secret|api-?key)\s+)("[^"]*"|'[^']*'|[^\s"'-][^\s"']*)/gi, hide)
+  .replace(/\b((?:mysql|mariadb)\b[^|;&]*?\s-p)(?=[^\s])("[^"]*"|'[^']*'|[^\s"']+)/gi, hide);
 // Journal text comes from the agent: no control characters (they could redraw the terminal), one line, masked, cut.
 export const plain = (value, n = 160) => clip(scrub(String(value ?? "")).replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069]+/g, " ").trim(), n);
 const share = (part, total) => (total ? Math.round((part / total) * 1000) / 10 : 0);
@@ -65,11 +69,14 @@ export function securitySummary(entries, { since = null, session = null, top = 1
   }
   const decisions = Object.fromEntries(["allow", "ask", "deny"].map(decision => [decision, { count: count(decision), percent: share(count(decision), calls.length) }]));
   const times = calls.map(call => call.t).filter(Boolean);
+  const bloat = contextBloat([...entries].sort((a, b) => timeOf(a) - timeOf(b)), entry => (since === null || timeOf(entry) >= since) && (session === null || entry.session === session));
   const iso = time => (time ? new Date(time).toISOString() : null);
   return {
     since: iso(since), from: iso(times[0]), to: iso(times.at(-1)),
     calls: calls.length, sessions: new Set(calls.map(call => call.session).filter(Boolean)).size, mcp_calls: calls.filter(call => isMcpTool(call.tool)).length,
     decisions, recorded: calls.filter(call => call.decision === "allow" && call.warned).length, approved: calls.filter(call => call.approved).length,
+    // From the token usage of the model calls that went through the gateway; null when there are none.
+    replayRatio: bloat?.ratio ?? null, contextBloat: bloat,
     rules: [...rules.values()].sort((a, b) => b.total - a.total || a.rule.localeCompare(b.rule)).slice(0, top),
     targets_total: targets.size, targets: [...targets.values()].sort((a, b) => b.deny + b.ask - a.deny - a.ask).slice(0, top),
     recent: calls.filter(call => call.decision !== "allow").slice(-recent).reverse()
@@ -83,24 +90,26 @@ const facts = s => [`${s.sessions} session${s.sessions === 1 ? "" : "s"}`, `${s.
 const LABELS = [["allow", "Allowed"], ["ask", "Asked"], ["deny", "Denied"]];
 
 export function renderSummaryText(s) {
-  if (!s.calls) return `Guard summary: no inspected calls${s.since ? ` since ${stamp(s.since)} UTC` : ""}.\n`;
+  const context = s.contextBloat ? ["Context replay", ...bloatLines(s.contextBloat).map(line => `  ${line}`), ""] : [];
+  if (!s.calls) return [`Guard summary: no inspected calls${s.since ? ` since ${stamp(s.since)} UTC` : ""}.`, ...(context.length ? ["", ...context] : [""])].join("\n");
   const width = Math.max(...s.rules.map(rule => rule.rule.length), 4);
   return [`Guard summary, ${range(s)}`, "", `${s.calls} inspected call${s.calls === 1 ? "" : "s"}`,
     ...LABELS.map(([key, label]) => `  ${label.padEnd(8)} ${String(s.decisions[key].count).padStart(6)}  ${s.decisions[key].percent.toFixed(1).padStart(5)}%`), `  ${facts(s)}`,
     "", "Top rules", ...(s.rules.length ? s.rules.map(rule => `  ${rule.rule.padEnd(width)}  ${[["denied", rule.deny], ["asked", rule.ask], ["recorded", rule.recorded]].filter(([, n]) => n).map(([label, n]) => `${n} ${label}`).join(", ")}`) : ["  none"]),
     "", `Denied or asked targets (${s.targets.length} of ${s.targets_total})`, ...(s.targets.length ? s.targets.map(item => `  ${item.deny + item.ask}x  ${item.target}`) : ["  none"]),
-    "", "Latest denied and asked calls", ...(s.recent.length ? s.recent.flatMap(call => [`  ${stamp(call.time)}  ${call.decision.padEnd(4)}  ${call.rule ?? "-"}  ${call.tool}: ${call.target}`, ...(call.reason ? [`      ${call.reason}`] : [])]) : ["  none"]), ""].join("\n");
+    "", "Latest denied and asked calls", ...(s.recent.length ? s.recent.flatMap(call => [`  ${stamp(call.time)}  ${call.decision.padEnd(4)}  ${call.rule ?? "-"}  ${call.tool}: ${call.target}`, ...(call.reason ? [`      ${call.reason}`] : [])]) : ["  none"]), "", ...context].join("\n");
 }
 
 export function renderSummaryMarkdown(s) {
   const cell = value => `\`${String(value ?? "-").replace(/`/g, "'").replace(/\|/g, "\\|") || "-"}\``;
   const rows = (head, list) => [`| ${head.join(" | ")} |`, `|${head.map(() => " --- ").join("|")}|`, ...list.map(row => `| ${row.join(" | ")} |`)];
-  if (!s.calls) return `## Guard summary\n\nNo inspected calls${s.since ? ` since ${stamp(s.since)} UTC` : ""}.\n`;
+  const context = s.contextBloat ? ["", "### Context replay", "", ...bloatLines(s.contextBloat).map(line => `- ${line.replace(/agentleisure-guard defrag .*$/, "`$&`")}`)] : [];
+  if (!s.calls) return ["## Guard summary", "", `No inspected calls${s.since ? ` since ${stamp(s.since)} UTC` : ""}.`, ...context, ""].join("\n");
   return ["## Guard summary", "", `${range(s)}. ${s.calls} inspected call${s.calls === 1 ? "" : "s"}, ${facts(s)}.`, "",
     ...rows(["Decision", "Calls", "Share"], LABELS.map(([key, label]) => [label, s.decisions[key].count, `${s.decisions[key].percent.toFixed(1)}%`])),
     "", "### Top rules", "", ...(s.rules.length ? rows(["Rule", "Denied", "Asked", "Recorded"], s.rules.map(rule => [cell(rule.rule), rule.deny, rule.ask, rule.recorded])) : ["None."]),
     "", `### Denied or asked targets (${s.targets.length} of ${s.targets_total})`, "", ...(s.targets.length ? rows(["Target", "Denied", "Asked"], s.targets.map(item => [cell(item.target), item.deny, item.ask])) : ["None."]),
-    "", "### Latest denied and asked calls", "", ...(s.recent.length ? rows(["Time (UTC)", "Decision", "Rule", "Tool", "Target"], s.recent.map(call => [stamp(call.time), call.decision, cell(call.rule), cell(call.tool), cell(call.target)])) : ["None."]), ""].join("\n");
+    "", "### Latest denied and asked calls", "", ...(s.recent.length ? rows(["Time (UTC)", "Decision", "Rule", "Tool", "Target"], s.recent.map(call => [stamp(call.time), call.decision, cell(call.rule), cell(call.tool), cell(call.target)])) : ["None."]), ...context, ""].join("\n");
 }
 
 // ---------- SARIF 2.1.0, for GitHub Code Scanning (github/codeql-action/upload-sarif) ----------

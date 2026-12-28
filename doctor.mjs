@@ -7,18 +7,22 @@ import { accessSync, constants, existsSync, readFileSync, statSync } from "node:
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { classifyCall, enforces, protectedFile } from "./agent-guard.mjs";
+import { REDACTIONS, classifyCall, enforces, protectedFile } from "./agent-guard.mjs";
+import { AGENTS, GUARD_HOOK, hookMap } from "./agents.mjs";
 import { matcherCovers } from "./audit-core.mjs";
 import { DEFAULTS, MODES, PRESETS, TASK_PRESETS, parseYaml } from "./gateway/config.mjs";
+import { lintYaml } from "./gateway/presets.mjs";
+import { replayLimit } from "./gateway/context.mjs";
 import { journalOff } from "./gateway/journal.mjs";
+import { describeLicense, licenseStatus } from "./license.mjs";
 import { POLICY_FILE, validatePolicy } from "./policy.mjs";
 
-export { matcherCovers };
+export { lintYaml, matcherCovers };
 const HERE = dirname(fileURLToPath(import.meta.url));
 const USAGE = `usage: agentleisure-guard doctor [--root <dir>] [--json] [--strict]
 
-Checks, without changing anything: the hook settings of Claude Code, Cursor and Codex (project and home folder), agentleisure.yaml,
-agentleisure.policy.json, the guard's own files and whether the journal can be written.
+Checks, without changing anything: the hook settings of Claude Code, Cursor, Codex, Windsurf and OpenHands (project and
+home folder), agentleisure.yaml, agentleisure.policy.json, the guard's own files and whether the journal can be written.
 --root <dir>  the project to look at (default: the current folder)
 --json        the same as data
 --strict      exit code 1 when a check is a warning or a failure, for CI and onboarding scripts
@@ -30,99 +34,78 @@ const sha256 = path => createHash("sha256").update(readFileSync(path)).digest("h
 const readText = path => { try { return statSync(path).isFile() ? readFileSync(path, "utf8") : null; } catch { return null; } };
 
 // ---------- hook settings ----------
-const AGENTS = [
-  { agent: "Claude Code", files: [".claude/settings.json", ".claude/settings.local.json"] },
-  { agent: "Cursor", files: [".cursor/hooks.json"] },
-  { agent: "Codex", files: [".codex/hooks.json", ".codex/config.toml"] },
-];
-const GUARD_HOOK = /agentleisure-guard[^\s"']*["']?\s+hook(?![\w-])|agent-guard-claude-hook\.mjs/;
-// The matchers under which the guard runs before a tool call. { error } when the file cannot be read as what it should be.
-function wiring(path, text) {
+// An answer of "ask" does not stop Codex: the hook has to know that it talks to Codex, or run with --auto.
+const ASKS_CODEX = /\shook(?![^\n]*\s--(auto|agent[ =]codex)\b)/;
+// The matchers under which the guard runs before a tool call, in Claude Code's tool names. { error } when the file cannot be read as what it should be.
+function wiring(id, path, text) {
   if (path.endsWith(".toml")) {
-    const live = text.split(/\r?\n/).filter(line => !/^\s*#/.test(line)); const matchers = []; let table = ""; let matcher = "";
+    const live = text.split(/\r?\n/).filter(line => !/^\s*#/.test(line)); const matchers = []; let table = ""; let matcher = ""; let asks = false;
     for (const line of live) {
       const head = /^\s*\[+\s*([^\]]+?)\s*\]+/.exec(line);
       if (head) { table = head[1]; if (!/\.hooks$/.test(table)) matcher = ""; }
       const own = /^\s*matcher\s*=\s*(["'])(.*)\1\s*(?:#.*)?$/.exec(line);
       if (own) matcher = own[2].replace(/\\\\/g, "\\");
-      if (/pre_?tool_?use/i.test(`${table} ${line}`) && GUARD_HOOK.test(line)) matchers.push(/matcher\s*=\s*["']([^"']*)["']/.exec(line)?.[1] ?? matcher);
+      if (/pre_?tool_?use/i.test(`${table} ${line}`) && GUARD_HOOK.test(line)) { matchers.push(/matcher\s*=\s*["']([^"']*)["']/.exec(line)?.[1] ?? matcher); asks ||= ASKS_CODEX.test(line); }
     }
-    return { matchers, stop: live.some(line => GUARD_HOOK.test(line)) && live.some(line => /\bstop\b/i.test(line)) };
+    return { matchers, stop: live.some(line => GUARD_HOOK.test(line)) && live.some(line => /\bstop\b/i.test(line)), asks };
   }
   let settings;
   try { settings = JSON.parse(text.replace(/^\uFEFF/, "")); } catch { return { error: "is not valid JSON, so the agent ignores it" }; }
-  const hooks = isMap(settings?.hooks) ? settings.hooks : {};
-  const commands = (event, own) => (Array.isArray(event) ? event : []).filter(isMap).flatMap(group => [group, ...(Array.isArray(group.hooks) ? group.hooks : [])]
-    .filter(item => isMap(item) && GUARD_HOOK.test([item.command, ...listOf(item.args)].join(" "))).map(() => own ?? String(group.matcher ?? "")));
-  return { off: settings?.disableAllHooks === true, stop: commands(hooks.Stop ?? hooks.stop).length > 0,
-    matchers: [...commands(hooks.PreToolUse ?? hooks.preToolUse), ...commands(hooks.beforeShellExecution, "Bash"), ...commands(hooks.beforeMCPExecution, "^mcp__")] };
+  const found = isMap(settings) ? hookMap(id, settings).hooks : null; const hooks = isMap(found) ? found : {};
+  const lines = item => [item.command, item.powershell, ...listOf(item.args)].join(" ");
+  const entries = event => (Array.isArray(event) ? event : []).filter(isMap).flatMap(group => [group, ...(Array.isArray(group.hooks) ? group.hooks : [])].filter(item => isMap(item) && GUARD_HOOK.test(lines(item))).map(item => ({ matcher: String(group.matcher ?? ""), line: lines(item) })));
+  const commands = (event, own) => entries(event).map(item => own ?? item.matcher);
+  const before = hooks.PreToolUse ?? hooks.preToolUse ?? hooks.pre_tool_use;
+  // OpenHands compares a plain name whole and has its own names; its MCP tools carry no prefix, so only a matcher for everything covers them.
+  const openhands = matcher => { const plain = matcher.trim().replace(/^\/(.*)\/$/, "$1"); return !plain || plain === "*" || plain === ".*" ? [""] : [...(matcherCovers(plain, "terminal") ? ["Bash"] : []), ...(matcherCovers(plain, "file_editor") ? ["Write|Edit"] : [])]; };
+  return { off: settings?.disableAllHooks === true, stop: commands(hooks.Stop ?? hooks.stop).length > 0, asks: id === "codex" && entries(before).some(item => ASKS_CODEX.test(item.line)),
+    matchers: [...(id === "openhands" ? commands(before).flatMap(openhands) : commands(before)), ...commands(hooks.beforeShellExecution, "Bash"), ...commands(hooks.beforeMCPExecution, "^mcp__"),
+      ...commands(hooks.pre_run_command, "Bash"), ...commands(hooks.pre_write_code, "Write|Edit"), ...commands(hooks.pre_mcp_tool_use, "^mcp__")] };
 }
 const bad = matcher => { if (/^[\w|\s-]*$|^\*$/.test(matcher.trim())) return false; try { new RegExp(matcher); return false; } catch { return true; } };
 
 function checkHooks(add, root, home) {
-  let wired = 0;
-  for (const { agent, files } of AGENTS) {
-    const matchers = []; let stop = false; let off = false;
-    for (const [folder, place] of root === home ? [[root, ""]] : [[root, ""], [home, "~/"]]) for (const file of files) {
+  let wired = 0; const agents = [];
+  for (const [key, { name: agent, files, home: homeFiles }] of Object.entries(AGENTS)) {
+    const matchers = []; let stop = false; let off = false; let asks = false; const places = [];
+    agents.push({ agent: key, name: agent, guarded: false, files: places });
+    for (const [folder, place, list] of root === home ? [[root, "", [...new Set([...files, ...homeFiles])]]] : [[root, "", files], [home, "~/", homeFiles]]) for (const file of list) {
       const text = readText(join(folder, file));
       const id = `hook:${place}${file}`;
-      if (text === null) { if (!place && file !== ".codex/hooks.json") add(id, "info", `${agent}: no ${file}`); continue; }
-      const found = wiring(file, text);
+      if (text === null) { if (!place && files.includes(file) && file !== ".codex/hooks.json") add(id, "info", `${agent}: no ${file}`); continue; }
+      const found = wiring(key, file, text);
       if (found.error) { add(id, "fail", `${agent}: ${place}${file} ${found.error}`); continue; }
-      off ||= found.off === true; stop ||= found.stop; matchers.push(...found.matchers);
-      if (found.matchers.length) add(id, "ok", `${agent}: the guard hook is in ${place}${file}`);
+      off ||= found.off === true; stop ||= found.stop; asks ||= found.asks === true; matchers.push(...found.matchers);
+      if (found.matchers.length) { places.push(`${place}${file}`); add(id, "ok", `${agent}: the guard hook is in ${place}${file}`); }
       else if (!place) add(id, "info", `${agent}: ${file} has no guard hook`);
       if (found.matchers.some(bad)) add(`${id}:matcher`, "fail", `${agent}: a hook matcher in ${place}${file} is not a valid pattern`);
     }
     if (off) add(`hooks-off:${agent}`, "fail", `${agent}: disableAllHooks is on, so no hook runs`, "Remove disableAllHooks from the settings.");
     if (!matchers.length) continue;
-    if (!off) wired++;
+    if (!off) { wired++; agents[agents.length - 1].guarded = true; }
     const missing = ["Bash", "Write", "Edit"].filter(tool => !matchers.some(matcher => matcherCovers(matcher, tool)));
     if (agent === "Claude Code") add("hook-tools", missing.length ? "warn" : "ok", missing.length ? `${agent}: the hook matcher leaves out ${missing.join(", ")}` : `${agent}: shell commands and file edits reach the hook`, missing.length ? "Add the tools to the matcher." : undefined);
+    else {
+      const covers = tool => matchers.some(matcher => matcherCovers(matcher, tool));
+      const gaps = [...(covers("Bash") ? [] : ["shell commands"]), ...(covers("Write") || covers("apply_patch") ? [] : ["file edits"])];
+      // Cursor and Codex setups from before this check stay healthy when only file edits are missing.
+      const known = key === "cursor" || key === "codex";
+      add(`hook-tools:${agent}`, !gaps.length ? "ok" : known ? "info" : "warn", gaps.length ? `${agent}: ${gaps.join(" and ")} do not reach the hook` : `${agent}: shell commands and file edits reach the hook`, gaps.length ? `Run "npx agentleisure-guard init --agent ${key} --force".` : undefined);
+    }
+    if (asks) add(`hook-ask:${agent}`, "warn", `${agent}: the hook answers "ask" for risky calls, and ${agent} runs those without a question`, `Run "npx agentleisure-guard init --agent ${key} --force", or add --agent ${key} to the hook command: then they are refused.`);
     const mcp = matchers.some(matcher => matcherCovers(matcher, "mcp__server__tool"));
-    add(`hook-mcp:${agent}`, mcp ? "ok" : "warn", mcp ? `${agent}: MCP tool calls reach the hook` : `${agent}: the matcher has no mcp__.*, so MCP tool calls are not checked`, mcp ? undefined : "Add |mcp__.* to the PreToolUse matcher.");
+    add(`hook-mcp:${agent}`, mcp ? "ok" : "warn", mcp ? `${agent}: MCP tool calls reach the hook` : ["claude", "codex"].includes(key) ? `${agent}: the matcher has no mcp__.*, so MCP tool calls are not checked` : `${agent}: MCP tool calls do not reach the hook`,
+      mcp ? undefined : ["claude", "codex"].includes(key) ? "Add |mcp__.* to the PreToolUse matcher." : `Run "npx agentleisure-guard init --agent ${key} --force".`);
     if (agent === "Claude Code" && !stop) add("hook-stop", "info", `${agent}: no Stop hook, so "tests are green" is not checked at the end of a turn`);
   }
-  if (!wired) add("hook", "fail", "No agent runs the guard hook: nothing is checked before a tool call", "Run \"npx agentleisure-guard blast --fix\", or add the hook by hand (README, \"MCP tool calls\").");
+  if (!wired) add("hook", "fail", "No agent runs the guard hook: nothing is checked before a tool call", "Run \"npx agentleisure-guard init --agent claude\" (or cursor, codex, windsurf, openhands, all).");
+  return agents;
 }
 
 // ---------- agentleisure.yaml ----------
-/** Lines that the small YAML reader of the guard would skip or misread: [{ line, why }]. The text of the line is not repeated. */
-export function lintYaml(source) {
-  const problems = []; const open = []; // the maps around this line: { indent, keys, value }
-  String(source).split(/\r?\n/).forEach((raw, index) => {
-    const text = raw.replace(/^\uFEFF/, "").replace(/\s+#.*$/, "").replace(/^#.*$/, "");
-    if (!text.trim()) return;
-    const say = why => problems.push({ line: index + 1, why });
-    if (/^\s*\t/.test(text)) return say("is indented with a tab");
-    let indent = text.length - text.trimStart().length; let own = text.trim();
-    while (open.length && open[open.length - 1].indent > indent) open.pop();
-    if (own === "-" || own.startsWith("- ")) {
-      if (own === "-") return say("is an empty list item");
-      const item = own.slice(2).trim();
-      if (!/^[\w.-]+:(\s|$)/.test(item)) return value(item, say);
-      indent += 2; own = item; open.push({ indent, keys: new Set(), value: false }); // every item is a map of its own
-    }
-    const pair = /^([\w.-]+):(?:\s+(.*))?$/.exec(own);
-    if (!pair) return say("is not \"key: value\" or \"- item\"");
-    let level = open[open.length - 1];
-    if (!level || level.indent < indent) { if (level?.value) return say("is indented under a key that already has a value"); level = { indent, keys: new Set(), value: false }; open.push(level); }
-    if (level.keys.has(pair[1])) say(`repeats the key ${pair[1]}`);
-    level.keys.add(pair[1]); level.value = Boolean(pair[2]);
-    value(pair[2] ?? "", say);
-  });
-  return problems;
-}
-function value(text, say) {
-  if (/^\[/.test(text) && !/\]$/.test(text)) say("starts a list that does not end on the same line");
-  else if (/^\{/.test(text)) say("has an inline { } map, which the guard does not read");
-  else if (/^[|>][+-]?$/.test(text)) say("starts a block of text, which the guard does not read");
-  else if (/^["']/.test(text) && !/^(["']).*\1$/.test(text)) say("has a quote that is not closed");
-}
-
 const EXTRA_KEYS = { "": ["approval", "tests"], secrets: ["read_mode"], approval_isolation: ["mode", "policy_files"],
   write_boundary: ["mode", "enabled", "allow_test_runners", "writable_scratch_dirs", "source_paths"] };
-const TYPO_SECTIONS = ["egress", "drift", "anti_tamper", "sql_guard", "secret_guard", "secrets", "spend_vault", "action_ttl", "write_boundary"];
+const TYPO_SECTIONS = ["budget", "egress", "drift", "anti_tamper", "sql_guard", "secret_guard", "secrets", "spend_vault", "action_ttl", "write_boundary"];
 const snake = key => key.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`);
 const leaves = (map, path = "") => Object.entries(map).flatMap(([key, item]) => (isMap(item) ? leaves(item, `${path}${key}.`) : [[`${path}${key}`, item]]));
 const at = (map, path) => path.split(".").reduce((node, key) => (isMap(node) ? node[key] : undefined), map);
@@ -151,6 +134,9 @@ function checkConfig(add, root, home) {
     if (config.mode !== undefined && !MODES.includes(config.mode)) problems.push(`mode has to be ${MODES.join(", ")}`);
     for (const [key, item] of Object.entries(config)) if (isMap(item) && (item.mode ?? null) !== null && key !== "approval" && !MODES.includes(item.mode)) problems.push(`${key}.mode has to be ${MODES.join(", ")}`);
     for (const key of ["egress", "drift", "anti_tamper", "secrets", "budget"]) if (config[key] !== undefined && config[key] !== null && !isMap(config[key])) problems.push(`${key} has to be a section`);
+    if ((config.secrets?.redaction ?? null) !== null && !REDACTIONS.includes(config.secrets.redaction)) problems.push(`secrets.redaction has to be ${REDACTIONS.join(" or ")}`);
+    const ratio = config.budget?.max_context_replay_ratio ?? config.budget?.maxContextReplayRatio ?? null;
+    if (ratio !== null && replayLimit(config.budget) === null) problems.push("budget.max_context_replay_ratio has to be a number above 0");
     add("config-parse", problems.length ? "fail" : "ok", problems.length ? `${label}: ${problems.slice(0, 5).join("; ")}${problems.length > 5 ? `; and ${problems.length - 5} more` : ""}` : `${label} parses`,
       problems.length ? "The guard skips what it cannot read, so a rule may be off." : undefined);
     const unknown = [...Object.keys(config).filter(key => !Object.hasOwn(DEFAULTS, snake(key)) && !EXTRA_KEYS[""].includes(key)),
@@ -162,7 +148,7 @@ function checkConfig(add, root, home) {
   const modeOf = section => (MODES.includes(config[section]?.mode) ? config[section].mode : MODES.includes(config.mode) ? config.mode : "warn");
 
   const allow = listOf(config.anti_tamper?.allow);
-  const exposed = [".claude/settings.json", ".cursor/hooks.json", ".codex/config.toml", "agentleisure.yaml", POLICY_FILE].filter(file => !protectedFile(file, allow));
+  const exposed = [".claude/settings.json", ".cursor/hooks.json", ".codex/config.toml", ".windsurf/hooks.json", ".openhands/hooks.json", "agentleisure.yaml", POLICY_FILE].filter(file => !protectedFile(file, allow));
   add("anti_tamper", exposed.length ? "warn" : "ok", exposed.length ? `anti_tamper: always on, but anti_tamper.allow lets the agent change ${exposed.join(", ")}` : `anti_tamper: always on${allow.length ? `, ${allow.length} exception${allow.length === 1 ? "" : "s"}` : ""}`,
     exposed.length ? "Take the guard's own settings out of anti_tamper.allow." : undefined);
   const hosts = listOf(config.egress?.allow_hosts).length;
@@ -223,15 +209,17 @@ export function inspectSetup({ root = process.cwd(), home = homedir(), env = pro
   try { version = JSON.parse(readFileSync(join(HERE, "package.json"), "utf8")).version; } catch { /* guard-files says so */ }
   const node = Number(process.versions.node.split(".")[0]);
   add("node", node >= 20 ? "ok" : "fail", `Node.js ${process.versions.node}${node >= 20 ? "" : ", the guard needs 20 or later"}`);
-  checkHooks(add, folder, resolve(home));
+  const agents = checkHooks(add, folder, resolve(home));
   const config = checkConfig(add, folder, resolve(home));
   checkPolicy(add, folder);
   checkGuard(add, folder, version);
   checkJournal(add, config, folder, resolve(home), env);
+  // Only with a key set, and never a warning: no check and no rule depends on a license.
+  if (env.AGENTLEISURE_LICENSE_KEY) { const license = licenseStatus({ env }); add("license", license.valid ? "ok" : "info", `${describeLicense(license)}${license.valid ? "" : ". The guard works the same without one"}`); }
   if (existsSync(join(folder, ".guard-stop")) || (env.GUARD_KILL_FILE && existsSync(env.GUARD_KILL_FILE))) add("kill-switch", "warn", "The kill switch is on: the hook refuses every call", "Remove .guard-stop (or the GUARD_KILL_FILE file) when you are done.");
   const counts = { ok: 0, info: 0, warn: 0, fail: 0 };
   for (const check of checks) counts[check.status]++;
-  return { version, root: folder, healthy: counts.warn + counts.fail === 0, counts, checks };
+  return { version, root: folder, healthy: counts.warn + counts.fail === 0, counts, agents, checks };
 }
 
 const MARK = { ok: "ok  ", info: "info", warn: "WARN", fail: "FAIL" };
