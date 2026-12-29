@@ -2,16 +2,27 @@ name: Test
 
 on:
   push:
+    branches: ['**']
   pull_request:
 
 permissions:
   contents: read
 
+# A new push to the same branch or pull request replaces the run still in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  # macOS is not in the matrix for now. Since November 2026 GitHub's hosted macOS runners sometimes
+  # never pick a job up and cancel it after ~15 minutes ("The job was not acquired by Runner of type
+  # hosted even after multiple attempts"). Every Test run from Dec 28 on failed that way, although
+  # every job that got a runner (macOS included) passed. Add macos-latest back when capacity recovers.
   test:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         node: ['18', '22', '24']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
@@ -22,4 +33,5 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ matrix.node }}
-      - run: node --test tests/agent-guard.test.mjs tests/mcp-guard.test.mjs tests/snapshots.test.mjs tests/policy.test.mjs
+      # Every test file, each test capped at 2 minutes so a stuck test fails fast instead of hanging.
+      - run: node --test --test-timeout=120000 tests/agent-guard.test.mjs tests/mcp-guard.test.mjs tests/snapshots.test.mjs tests/policy.test.mjs tests/blast.test.mjs tests/replay.test.mjs

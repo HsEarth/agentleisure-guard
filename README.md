@@ -3,8 +3,19 @@
 [![npm version](https://img.shields.io/npm/v/agentleisure-guard.svg)](https://www.npmjs.com/package/agentleisure-guard)
 [![SLSA provenance](https://img.shields.io/badge/SLSA-provenance%20v1-2f5bea.svg)](https://www.npmjs.com/package/agentleisure-guard#provenance)
 [![Socket.dev](https://socket.dev/api/badge/npm/package/agentleisure-guard)](https://socket.dev/npm/package/agentleisure-guard)
+[![Test](https://github.com/HsEarth/agentleisure-guard/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/HsEarth/agentleisure-guard/actions/workflows/test.yml?query=branch%3Amain)
 
-Hard limits for AI agent tools, enforced in code instead of the prompt. Node 20+.
+**Check, stop, roll back.** A zero-dependency safety layer for Claude Code, Cursor, Codex, OpenClaw and MCP agents: it checks what your agent can break, stops destructive commands and secret leaks before they run, and rolls back the files an agent changed.
+
+Hard limits for AI agent tools, enforced in code instead of the prompt. Node 20+. Website: [agentleisure.com](https://agentleisure.com).
+
+```sh
+npx agentleisure-guard blast                           # check: what can your agent break on this machine?
+npx agentleisure-guard init --preset claude-code       # stop: hook, .env reads blocked, spend caps ($5/session, $20/day); also cursor, codex, openclaw
+npx agentleisure-guard undo --last                     # roll back: restore the files the last change touched
+```
+
+Since 0.9.0 the hook saves copies of files before it lets an agent change or delete them ([checkpoint and undo](#checkpoint-and-undo)), the [spend kill-switch](#hard-spend-caps) refuses every call once a cap is reached, and [`team push` / `team pull`](#team-page-and-license-keys) sync reports and the shared policy with the Team Hub.
 
 **0 dependencies · 0 install scripts.** Installs cleanly under npm v12 defaults, with nothing to approve in `allowScripts`.
 
