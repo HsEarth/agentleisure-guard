@@ -23,9 +23,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        node: ['18', '22', '24']
+        node: ['20', '22', '24']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    # Node 20+ is what the package supports (engines >=20). Node 18 is end-of-life and rejects --test-timeout.
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
