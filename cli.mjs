@@ -17,8 +17,14 @@
 //   agentleisure-guard defrag [file] [--json]                   prune the repetition out of a transcript or log
 //   agentleisure-guard license verify <key>                     check a Pro or Team key; no command needs one
 //   agentleisure-guard init [--preset standard|sandbox-lockdown] write agentleisure.yaml from a preset
+//   agentleisure-guard init --preset claude-code|cursor|codex|openclaw   the preset of one agent, with its hook
+//   agentleisure-guard budget [status|record|reset]              hard USD caps per session and per day
+//   agentleisure-guard checkpoint [label]                       save the files of this git project
+//   agentleisure-guard undo [--last | --list | <id>]            bring them back, or what the hook copied before the last call
+//   agentleisure-guard team push|pull                           the Team Hub: send counts, fetch the team's policy
 //   agentleisure-guard init --preset spend-vault                caps, expiry and approval isolation for an agent that can pay
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { isAbsolute, relative } from "node:path";
 import { classifyCall, scanUntrusted } from "./agent-guard.mjs";
 import { runMcpGuard, runMcpGuardRemote } from "./mcp-guard.mjs";
 import { DEFAULT_SNAPSHOT_DIR, listSnapshots, restoreSnapshot } from "./snapshots.mjs";
@@ -64,6 +70,11 @@ const HELP = `agentleisure-guard: hard limits for AI agent tools
   agentleisure-guard init --preset spend-vault
       For an agent that can pay: per-call and total USD caps, expired actions refused, no access to its own approval
       codes or caps.
+
+  agentleisure-guard init --preset claude-code|cursor|codex|openclaw [--force]
+      The preset of one agent from agentleisure.com/safety/presets: agentleisure.yaml, and the hook in the agent's settings. OpenClaw has no
+      hook yet: its preset is for the local gateway. Every preset sets spend caps ($5 a session, $20 a day) and refuses printing secret
+      files. Codex signed in with ChatGPT does not go through the gateway: there only the caps of the hook apply.
 
   agentleisure-guard init --agent claude|cursor|codex|windsurf|openhands|all [--force]
       Put the guard hook into this project's settings of one agent, several (cursor,codex) or all five. Other settings and
@@ -126,7 +137,26 @@ const HELP = `agentleisure-guard: hard limits for AI agent tools
 
   agentleisure-guard check <tool> '<json args>'
   agentleisure-guard scan <file>    (use - for stdin)
-  agentleisure-guard undo [id] [--snapshots <dir>]   list snapshots, or restore one
+
+  agentleisure-guard budget [status] | budget record ... | budget reset --session|--day|--all
+      Hard USD caps: budget.max_session_usd and budget.max_daily_usd in agentleisure.yaml. Once one is reached, the hook refuses every tool
+      call. An estimate from list prices, not the bill. Run "agentleisure-guard budget --help" for options.
+
+  agentleisure-guard checkpoint [label]
+      Save every tracked and untracked file of this git project, apart from ignored and credential files. No branch, commit or index
+      is changed.
+  agentleisure-guard undo --last
+      Take back the last change of the agent: the hook copies the files a call names before it edits, moves or deletes them. Again: one
+      call further back. A newer checkpoint, or a newer copy of the MCP gateway, comes first. Credential files are never copied.
+  agentleisure-guard undo [--list | <id>]
+      Bring the files back to the newest checkpoint, or to <id>, and remove files added since. The state before is saved first, so an undo
+      can be undone. --list shows the checkpoints and the copies of the hook and of the MCP gateway; undo <id> restores any of them
+      (--snapshots <dir>: another folder with copies of the gateway).
+
+  agentleisure-guard team push [--since 24h] [--dry-run] | team pull [--force]
+      The Team Hub: send the counts of the local journal, or fetch the team's agentleisure.yaml and agentleisure.policy.json. Needs
+      AGENTLEISURE_TEAM_KEY or AGENTLEISURE_LICENSE_KEY. Run "agentleisure-guard team --help" for options.
+
   agentleisure-guard policy init|check [file]       create or validate agentleisure.policy.json
 `;
 
@@ -198,22 +228,72 @@ ${HELP}`); process.exit(2); }
 } else if (command === "undo") {
   const dirFlag = rest.indexOf("--snapshots");
   const dir = dirFlag >= 0 ? rest[dirFlag + 1] : DEFAULT_SNAPSHOT_DIR;
-  const id = rest.find((word, index) => !word.startsWith("--") && index !== dirFlag + 1);
-  if (!id) {
-    const list = listSnapshots(dir).slice(0, 20);
-    if (!list.length) process.stdout.write(`No snapshots in ${dir}
-`);
-    for (const item of list) process.stdout.write(`${item.id}  ${item.ts}  ${item.tool}  ${item.items.map(entry => entry.original).join(", ")}
-`);
-  } else {
+  const id = rest.find((word, index) => !word.startsWith("--") && (dirFlag < 0 || index !== dirFlag + 1));
+  const unknown = rest.find(word => word.startsWith("--") && !["--snapshots", "--list", "--last", "--json"].includes(word));
+  const { CHECKPOINT_ID, describeCheckpoint, listCheckpoints, runUndo } = await import("./checkpoint.mjs");
+  const { gitTop, listHookSnapshots, projectStore, restoreHookSnapshot, snapshotLimits } = await import("./hook-snapshots.mjs"); const { projectRoot } = await import("./hook.mjs"); const { loadConfig } = await import("./gateway/config.mjs");
+  // Outside a git project there are no checkpoints, only the copies of the hook and of the MCP gateway.
+  let checkpoints = []; if (dirFlag < 0) { try { checkpoints = listCheckpoints(); } catch { checkpoints = []; } }
+  const root = gitTop(process.cwd()) ?? projectRoot(process.cwd()); const store = dirFlag < 0 ? projectStore(root) : null; const copies = store ? listHookSnapshots(store) : [];
+  const listing = rest.includes("--list"); const last = rest.includes("--last"); const json = rest.includes("--json");
+  const gateway = () => { try { return listSnapshots(dir); } catch { return []; } };
+  const plain = path => String(path).replace(/[\u0000-\u001f\u007f-\u009f]/g, "?"); const lines = (title, paths) => (paths.length ? `${title} (${paths.length}):\n${paths.map(path => `  ${plain(path)}\n`).join("")}` : "");
+  const undoHook = chosen => {
     try {
-      const result = restoreSnapshot(id, dir);
-      process.stdout.write(`Restored: ${result.restored.join(", ")}${result.previous ? `
+      let limits; try { limits = snapshotLimits(loadConfig(null, projectRoot(process.cwd()))) ?? undefined; } catch { limits = undefined; }
+      const result = restoreHookSnapshot(store, chosen, { limits }); const taken = copies.find(item => item.id === chosen);
+      if (json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      else process.stdout.write(`Back to ${result.kind === "session-start" ? "the start of the session" : `the state before ${plain(taken.tool)}${taken.args ? `: ${plain(taken.args).slice(0, 120)}` : ""}`} (${taken.ts.slice(0, 19).replace("T", " ")} UTC).\n${lines("Restored", result.restored)}${lines("Removed, made by that call", result.removed)}`
+        + `${result.skipped.length ? `Never copied, so not restored (${result.skipped.length}):\n${result.skipped.map(item => `  ${plain(item.path)}: ${item.why}\n`).join("")}` : ""}${result.previous ? `To take this back: agentleisure-guard undo ${result.previous}\n` : ""}`);
+      if (result.failed.length) { process.stderr.write(`Not restored:\n${result.failed.map(item => `  ${plain(item.path)}: ${item.why}\n`).join("")}`); process.exitCode = 1; }
+    } catch (error) { process.stderr.write(`${error instanceof Error ? error.message : error}\n`); process.exitCode = 1; }
+  };
+  const undoGateway = chosen => {
+    try {
+      const result = restoreSnapshot(chosen, dir);
+      if (json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      else process.stdout.write(`Restored: ${result.restored.join(", ")}${result.previous ? `
 The state before this restore is saved as ${result.previous}` : ""}
 `);
     } catch (error) { process.stderr.write(`${error instanceof Error ? error.message : error}
 `); process.exitCode = 1; }
+  };
+  if (unknown || (last && (id || listing)) || (dirFlag >= 0 && !rest[dirFlag + 1])) { process.stderr.write(`${unknown ? `unknown option ${unknown}` : last && (id || listing) ? "--last goes without an id and without --list" : "--snapshots needs a folder"}\nusage: agentleisure-guard undo [--last | --list | <id>] [--json] [--snapshots <dir>]\n`); process.exitCode = 2; }
+  else if (last) {
+    // The newest of three: what the hook copied before a call, a checkpoint a person made, and what the MCP gateway copied for this project.
+    const inProject = item => item.items.length > 0 && item.items.every(entry => { const way = relative(root, entry.original); return way && !way.startsWith("..") && !isAbsolute(way); });
+    const all = gateway(); const taken = new Set(all.map(item => /^undo (\S+) /.exec(item.tool)?.[1]).filter(Boolean));
+    const choices = [...copies.filter(item => item.kind === "call" && !item.undone).map(item => ({ id: item.id, time: Date.parse(item.ts), run: undoHook })),
+      ...checkpoints.filter(item => item.kind !== "before-undo").map(item => ({ id: item.id, time: Date.parse(item.created), run: chosen => { process.exitCode = runUndo(chosen, { json }); } })),
+      ...all.filter(item => !item.tool.startsWith("undo ") && !taken.has(item.id) && (dirFlag >= 0 || inProject(item))).map(item => ({ id: item.id, time: Date.parse(item.ts), run: undoGateway }))];
+    const newest = choices.reduce((best, item) => (best === null || item.time > best.time ? item : best), null);
+    if (newest) newest.run(newest.id); else { process.stderr.write("There is nothing to undo in this project: no copy made by the hook or the MCP gateway, and no checkpoint.\n"); process.exitCode = 1; }
   }
+  else if (id && CHECKPOINT_ID.test(id)) process.exitCode = runUndo(id, { json });
+  else if (id && copies.some(item => item.id === id)) undoHook(id);
+  else if (!id && !listing && checkpoints.some(item => item.kind !== "before-undo")) process.exitCode = runUndo(null, { json });
+  else if (!id) {
+    if (checkpoints.length) process.stdout.write(`Checkpoints of this project, newest first:\n${checkpoints.map(describeCheckpoint).join("")}\n`);
+    else if (dirFlag < 0) process.stdout.write("No checkpoints here (agentleisure-guard checkpoint makes one).\n");
+    if (copies.length) process.stdout.write(`Copies made by the hook in this project, newest first (undo --last takes the first one that is not marked):\n${copies.slice(0, 100).map(item => `${item.id}  ${item.ts.slice(0, 19).replace("T", " ")}  ${plain(item.kind === "call" ? item.tool : item.kind)}  ${plain([...item.items, ...(item.absent ?? [])].slice(0, 5).map(entry => relative(root, entry.original) || entry.original).join(", ")) || "(no files)"}${item.undone ? "  [undone]" : ""}\n`).join("")}\n`);
+    else if (dirFlag < 0) process.stdout.write("No copies made by the hook in this project yet.\n");
+    if (dirFlag < 0) process.stdout.write("Copies made by the MCP gateway:\n");
+    const list = gateway().slice(0, 20);
+    if (!list.length) process.stdout.write(`No snapshots in ${dir}
+`);
+    for (const item of list) process.stdout.write(`${item.id}  ${item.ts}  ${item.tool}  ${item.items.map(entry => entry.original).join(", ")}
+`);
+  } else undoGateway(id);
+} else if (command === "checkpoint") {
+  const { runCheckpoint } = await import("./checkpoint.mjs");
+  process.exitCode = runCheckpoint(rest);
+} else if (command === "budget") {
+  const { runBudget } = await import("./spend-killswitch.mjs"); const { loadConfig } = await import("./gateway/config.mjs"); const { projectRoot } = await import("./hook.mjs");
+  try { const root = projectRoot(process.cwd()); process.exitCode = runBudget(rest, { root, config: loadConfig(null, root) }); }
+  catch (error) { process.stderr.write(`${error instanceof Error ? error.message : error}\n`); process.exitCode = 1; }
+} else if (command === "team") {
+  const { runTeam } = await import("./team-sync.mjs");
+  process.exitCode = await runTeam(rest);
 } else if (command === "blast") {
   process.exitCode = await runBlast(rest);
 } else if (command === "doctor") {
@@ -243,17 +323,21 @@ The state before this restore is saved as ${result.previous}` : ""}
     } else if (flag === "--force") force = true;
     else { bad = `unknown option ${flag}`; break; }
   }
-  const { PRESET_NAMES, renderPresetYaml } = await import("./gateway/config.mjs");
+  const { AGENT_NEXT_STEPS, AGENT_PRESET_NAMES, PRESET_NAMES: GENERAL, renderPresetYaml } = await import("./gateway/config.mjs"); const PRESET_NAMES = [...GENERAL, ...AGENT_PRESET_NAMES];
   if (!bad && !PRESET_NAMES.includes(preset)) bad = `unknown preset "${preset}". Known presets: ${PRESET_NAMES.join(", ")}`;
+  // The preset of an agent brings its hook along, unless --agent names other ones.
+  const own = AGENT_PRESET_NAMES.includes(preset); if (own && agents === null && preset !== "openclaw") agents = preset === "claude-code" ? "claude" : preset;
   const { agentList, runInstall } = await import("./install.mjs");
   const chosen = agents === null ? { ids: [] } : agentList(agents);
   if (!bad && !chosen.ids) bad = `unknown agent "${chosen.unknown}". Known agents: claude, cursor, codex, windsurf, openhands, all`;
-  if (!bad && chosen.ids.length) process.exitCode = runInstall(chosen.ids, { force });
+  const stop = own && existsSync(out) && !force; // no hook for a preset that is not written
+  if (!bad && !stop && chosen.ids.length) process.exitCode = runInstall(chosen.ids, { force });
   if (bad) { process.stderr.write(`${bad}\nusage: agentleisure-guard init [--preset ${PRESET_NAMES.join("|")}] [--out <file>] [--agent claude|cursor|codex|windsurf|openhands|all] [--force]\n`); process.exitCode = 2; }
   else if (chosen.ids.length && !yaml) { /* only the hook was asked for */ }
   else if (existsSync(out) && !force) { process.stderr.write(`${out} already exists. Use --force to overwrite it.\n`); process.exitCode = 1; }
   else {
-    try { writeFileSync(out, renderPresetYaml(preset)); process.stdout.write(`Created ${out} (preset: ${preset}). The hook and the gateway read it from the project folder.\n`); }
+    try { writeFileSync(out, renderPresetYaml(preset)); process.stdout.write(`Created ${out} (preset: ${preset}). The hook and the gateway read it from the project folder.\n`);
+      if (own) process.stdout.write(AGENT_NEXT_STEPS[preset]); }
     catch (error) { process.stderr.write(`${error instanceof Error ? error.message : error}\n`); process.exitCode = 1; }
   }
 } else if (command === "test") {

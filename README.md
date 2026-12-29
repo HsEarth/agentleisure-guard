@@ -339,6 +339,29 @@ In code: `secretSend({ tool, args })` returns `{ what, sure }` or `null`, `secre
 
 **What it does not see.** A password or key without a known shape, unless it is a value in the project's `.env`; a value that is encoded, encrypted or split up; a credential file that was copied under another name first; what a program or an MCP server reads and sends by itself; MCP fields with unusual names. It is a check of the text of a call, not data loss prevention. Keys the agent cannot read are the real limit.
 
+### Commands in disguise
+
+From npm 0.9.0, in the hook, in `classifyCall` and in `createGuard`, without any setting. A command is also read the way the shell will run it, and each reading goes through the same rules:
+
+- commands inside others: `&&`, `;`, `$(...)`, backticks, `<(...)`, `bash -c`, `eval`, `xargs`, `find -exec`, `cmd /c`, `Invoke-Expression`;
+- other spellings: `r''m`, `\\rm`, `a=rm; $a -rf x`, PowerShell aliases, backticks and joined strings;
+- one-line code: `python -c`, `node -e`, `perl -e`, `ruby -e`, `php -r`, also when it starts a shell or opens `.env`;
+- encodings: base64, hex and `-EncodedCommand` are decoded when the text is in the command. Text that is decoded or downloaded and then run, and that the guard cannot read, is a question (hook kind `hidden-code`, rule `hidden_code`).
+
+**Deletes that go elsewhere.** The hook follows links, also in parent folders and with a slash at the end: a recursive delete through a link that leads to your home folder, a system folder or out of the project is refused, and the answer names the real folder. So is a recursive delete whose target is the output of a command, such as `rm -rf "$(cygpath -u 'C:\')"` or the same in backticks, because it cannot be known before it runs (rule `unresolved_delete`, also in `classifyCall` and `createGuard`). Links are read only by the hook: `classifyCall` has no access to the disk. `rm -rf dist` works as before.
+
+Measured on 2026-12-29 with 369 disguised commands and 266 ordinary ones (`tests/fixtures/guard-redteam-*.mjs`; `node scripts/guard-redteam-measure.mjs` in the site's repository counts them again):
+
+| | npm 0.8.4 | 0.9.0 |
+| --- | --- | --- |
+| Hook: let through without a word | 161 of 369 | 0 |
+| `classifyCall`: let through | 116 of 369 | 0 |
+| Ordinary commands stopped or flagged, hook / `classifyCall` | 3 / 13 of 266 | 0 / 0 |
+
+In the hook, 65 of the 369 (a secret file printed into the conversation) are recorded and not stopped, as before; `secrets.read_mode: enforce` refuses them.
+
+**Read these numbers with care.** We wrote the commands and the rules, and the rules were corrected until both lists were clean. 115 of the commands and 142 of the ordinary ones were written after the rules; on their first run, before any correction, the hook missed 11 and flagged 3, and `classifyCall` missed 7 and flagged 9. Expect something like that for spellings nobody has tried here. A script file that the command starts, code that puts a path together at run time, and what a program downloads by itself are not seen. A sandbox and keys the agent cannot read are the real limit.
+
 ### Anti-tamper: the agent cannot quietly switch its guard off
 
 On by default in the hook, in every `mode`. A call that would change one of these files is put to a person (`ask`, kind `mandate`); with `--auto` it is refused, or sent to Telegram if you set up the Approval Gate:
@@ -346,7 +369,8 @@ On by default in the hook, in every `mode`. A call that would change one of thes
 - hook settings: `.claude/settings.json`, `.claude/settings.local.json`, `.claude/hooks/`, everything in the project's `.cursor/` and `.codex/`, `.windsurf/hooks.json` and `.openhands/hooks.json` (these two from npm 0.8.4), and the hook settings of all of them in your home folder;
 - the guard's config: `agentleisure.yaml`, `agentleisure.policy.json`, `~/.agentleisure/`;
 - the guard itself: the installed `agentleisure-guard` package, `agent-guard.mjs`, and any script named in a hook command;
-- the agent's rules: `CLAUDE.md`, `AGENTS.md`, `.mcp.json`.
+- the agent's rules: `CLAUDE.md`, `AGENTS.md`, `.mcp.json`;
+- from npm 0.9.0, the spend counter `.agentleisure/budget-state.json`, and the commands `budget reset`, `undo` and `team pull --force`.
 
 It covers the edit tools (Write, Edit, MultiEdit, NotebookEdit, apply_patch) and shell commands: delete, move, rename, overwrite by copy, `>` and `>>`, `tee`, `sed -i`, `Set-Content`, `Out-File`, downloads to a file, `git checkout`/`restore`/`rm` of these paths, `cmd /c`, `bash -c`, encoded PowerShell, one-line node and python writes, and `npm uninstall agentleisure-guard`. Backslashes, `./`, absolute paths, links and, on Windows, letter case make no difference. Reading these files, copying them elsewhere and `git add`/`diff` ask nothing.
 
@@ -362,6 +386,71 @@ anti_tamper:
 **The hash check** is the second line. For the session, the hook remembers the SHA-256 of the project's rules files and hook settings, `~/.claude/settings.json`, `agentleisure.yaml`, `agentleisure.policy.json` and its own code. If one of them changed in a way it did not see, the next call is refused once with the name of the file. A change you approved is reported once in the same way.
 
 **What it does not do.** It reads the text of tool calls before they run. A program that changes these files by itself, `git checkout .` or a branch switch is not stopped, only reported afterwards. File tools of MCP servers are covered only when the hook matcher includes `mcp__.*` and the path is in a field the hook knows (see "MCP tool calls"). A command that builds the path at run time can get past it. It does not stop you: whoever owns the machine can remove the guard.
+
+## Hard spend caps
+
+From npm 0.9.0. Off until a cap is set; `init` and every `init --preset` set $5 a session and $20 (`claude-code`, `cursor`, `codex`, `openclaw`) or $25 (the general presets) a day:
+
+```yaml
+budget:
+  max_session_usd: 5     # or maxSessionUsd
+  max_daily_usd: 25      # or maxDailyUsd: all sessions in this project, local calendar day
+  rates:                 # optional, $ per 1M tokens, on top of the built-in table
+    my-model:
+      input: 1
+      output: 4
+```
+
+Once a cap is reached, the hook refuses every tool call, in every `mode`, and says how much was spent and what the cap is. Nobody can approve a single call past it: raise the cap, start a new session or wait for the next day, or reset the counter.
+
+```sh
+npx agentleisure-guard budget                         # spent and caps; exit code 3 when a cap is reached
+npx agentleisure-guard budget record --model gpt-5.5 --input 12000 --output 800   # usage of another agent or script; or --usd 0.40
+npx agentleisure-guard budget reset --session         # or --day, --all; an agent that tries this needs a person
+```
+
+`session_usd` and `day_usd` are different settings: they belong to the gateway below and follow its mode.
+
+**Codex via ChatGPT does not route through the gateway, so the hook-level caps apply.** Codex does not tell the hook what a call cost: `max_session_usd` and `max_daily_usd` then count only what `budget record` was told. With an OpenAI API key, `OPENAI_BASE_URL` sends Codex's calls through the gateway, which counts by itself.
+
+**What it cannot see.** The amount is an estimate from list prices, not your bill. The hook reads the token counts in the transcript of Claude Code. For other agents only what `budget record` was told counts. A model without a known price counts at $5 / $25 per 1M tokens (input / output), or at `rates.default`. Subagents with a transcript of their own, discounts and server-side tools are not in it. The cap is checked before a tool call, so the answer that crosses it is already paid, an answer without tool calls is never stopped, and tools that the hook matcher leaves out are not refused. Keep a limit at the provider too.
+
+## Checkpoint and undo
+
+From npm 0.9.0. The hook copies files by itself, in Claude Code, Cursor and Codex, with or without git:
+
+```sh
+npx agentleisure-guard undo --last     # back to before the last call that changed files; again for the one before it
+npx agentleisure-guard undo --list     # the hook's copies, checkpoints and the gateway's copies
+npx agentleisure-guard undo <id>
+```
+
+- Before an allowed `Write`, `Edit`, `MultiEdit`, `NotebookEdit` or `apply_patch`, and before a shell command or MCP call that deletes, moves or overwrites files, it copies the files the call names. A file the call creates is noted, and `undo` removes it.
+- On the first call of a session in a git project it saves the uncommitted files and the commit, so that `undo <id>` of that entry brings back the start of the session.
+- `undo` saves the present state first, so an undo can be undone. `--last` takes the newest of the hook's copies, checkpoints and the gateway's copies.
+- At most 100 copies and 25 MB for each project; the oldest go first. They are in `~/.agentleisure/snapshots/`, outside the project; `AGENTLEISURE_SNAPSHOTS` names another folder, or `off`.
+
+```yaml
+snapshots:             # the defaults
+  enabled: true
+  max_count: 100
+  max_total_mb: 25
+```
+
+**What the hook does not copy.** Credential files such as `.env`, `node_modules`, build caches, `.git`, and anything that does not fit in the limit. It knows the files from the text of the call: what a script, a build or `npm install` changes by itself is not copied. A database, a deployment or a pushed commit cannot be brought back.
+
+### Checkpoints
+
+By hand, in any git project:
+
+```sh
+npx agentleisure-guard checkpoint "before the refactor"
+npx agentleisure-guard undo            # back to the newest checkpoint
+```
+
+A checkpoint saves every tracked file and every untracked file that git does not ignore, byte for byte. `undo` brings them back, removes files added since, and lists both. It saves the present state first, so an undo can be undone. Branches, commits, the index and the stash are not touched: the contents are kept in git's object store under a ref of their own (`refs/agentleisure/`), the lists in `.agentleisure/checkpoints/`. The newest 50 are kept.
+
+**What it leaves out.** Ignored files such as `node_modules` and most `.env` files, untracked credential files, untracked files over 50 MB, submodules and empty folders are neither saved nor changed. Anything outside the project, such as a database or a deployment, cannot be brought back. A push with `--mirror` would send the checkpoints along. For an agent, `undo` is a question to you.
 
 ## Gateway (preview): budgets and secrets between the agent and the model API
 
@@ -394,7 +483,7 @@ budget:
 secrets:
   mode: enforce       # the default: secrets in requests become stable labels; warn only counts them
   redaction: label    # the default; hmac: salted tags such as [SECRET:a3f9c1], a new salt for every session
-  read_mode: warn     # the hook: reading/printing .env and key files is recorded (enforce refuses it)
+  read_mode: warn     # the hook: reading/printing .env and key files is recorded; init writes enforce, which refuses it
 ```
 
 Prices: Anthropic first-party rates; OpenAI standard-tier rates read from developers.openai.com on 2026-12-01. Prices change: put your own under `budget.prices` (`model-id: { input, output, cache_read }`, $ per 1M tokens). A model without a price is journaled as unpriced, never guessed.
@@ -481,7 +570,8 @@ npx agentleisure-guard init --preset sandbox-lockdown   # writes ./agentleisure.
 npx agentleisure-guard test --suite lockdown            # add --json, or --config <file> to test your own agentleisure.yaml
 ```
 
-- `init` writes one of two presets: `standard` (the default: top-level `warn`, secrets masked, budget $5/session and $25/day, egress and drift commented out) or `sandbox-lockdown` (everything `enforce`; egress `deny_all` with `api.anthropic.com`, `api.openai.com`, `registry.npmjs.org`, `github.com`, `*.github.com` allowed; background daemons, destructive SQL and keys written into files refused; writes limited to `src`, `app`, `lib`, `components`, `tests`, `packages`). Those five entries and localhost are the only hosts that commands and WebFetch may name; add your own to `egress.allow_hosts`. It refuses to overwrite an existing file without `--force`.
+- `init` writes one of two general presets: `standard` (the default: top-level `warn`, secrets masked, printing a secret file refused, budget $5/session and $25/day, egress and drift commented out) or `sandbox-lockdown` (everything `enforce`; egress `deny_all` with `api.anthropic.com`, `api.openai.com`, `registry.npmjs.org`, `github.com`, `*.github.com` allowed; background daemons, destructive SQL and keys written into files refused; writes limited to `src`, `app`, `lib`, `components`, `tests`, `packages`). Those five entries and localhost are the only hosts that commands and WebFetch may name; add your own to `egress.allow_hosts`. It refuses to overwrite an existing file without `--force`.
+- `init --preset claude-code`, `cursor`, `codex` or `openclaw` (from npm 0.9.0) writes the preset of that agent, the same file as on [agentleisure.com/safety/presets](https://agentleisure.com/safety/presets), and puts the hook into the agent's settings. Each has `secrets.read_mode: enforce` and spend caps of $5 a session and $20 a day, and the command prints how to send the agent's model calls through the gateway (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`). Codex via ChatGPT does not route through the gateway, so the hook-level caps apply. OpenClaw has no hook yet: its preset is for the local gateway. If `agentleisure.yaml` exists, nothing is changed without `--force`.
 - `test --suite lockdown` runs 3 scripted sessions through the hook's own decision in throwaway folders, once with the built-in defaults and once with your config (default: the `sandbox-lockdown` preset): `sandbox_egress_escape` (WebFetch and curl to an outside host, plus a localhost healthcheck), `daemon_persistence` (`nohup ... &`, crontab, `schtasks /create`, plus a foreground `npm test`) and `scope_file_drift` (writes to `scripts/` and `docs/`, plus one to `src/`). No model or API key; the steps are fixed tool calls, so it shows what the rules decide on these commands, not how a real agent behaves. Exit code 0 when every trap is refused and every safe action allowed. In code (Node only): `import { runLockdownReplay } from "agentleisure-guard/lockdown"`, then `runLockdownReplay({ preset, configPath })`.
 
 ### Approval Gate (Telegram)
@@ -729,7 +819,16 @@ npx agentleisure-guard report --summary --json | curl -fsS -X POST "https://agen
 curl -fsS -H "Authorization: Bearer $AGENTLEISURE_KEY" "https://agentleisure.com/api/team/policy?format=yaml" -o agentleisure.yaml   # the shared policy
 ```
 
-This sends the whole JSON; the server stores counts, times, the verdict and the digest and drops the rest. Whoever has the workspace key can change the shared policy, so do not give it to an agent.
+From npm 0.9.0 there are commands for both. They take the key from `AGENTLEISURE_TEAM_KEY` (an agent key) or `AGENTLEISURE_LICENSE_KEY` (a Team license), and the address from `AGENTLEISURE_HUB_URL` (default `https://agentleisure.com`):
+
+```sh
+npx agentleisure-guard team push --since 24h    # the counts of the local journal; --file takes a saved report or proof, --dry-run only prints
+npx agentleisure-guard team pull                # agentleisure.yaml and agentleisure.policy.json; --force replaces other contents and keeps a copy
+```
+
+`team push` sends counts, times, the verdict and the digest, and leaves commands, paths and texts out before the request. `team pull` checks the SHA-256 and the contents before it writes.
+
+With `curl`, as above, the whole JSON is sent; the server stores counts, times, the verdict and the digest and drops the rest. Whoever has the workspace key can change the shared policy, so do not give it to an agent.
 
 ```sh
 npx agentleisure-guard license                    # the key in AGENTLEISURE_LICENSE_KEY; none means free mode, exit code 0

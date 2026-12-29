@@ -207,6 +207,33 @@ export function runPrComment(argv?: string[], options?: { cwd?: string; env?: Re
 /** Runs `agentleisure-guard proof` with these arguments. Exit codes: 0 done, 1 --strict found something critical or high, 2 wrong option, no diff or no such file. */
 export function runProof(argv?: string[], options?: { cwd?: string; out?: (text: string) => unknown; err?: (text: string) => unknown }): Promise<0 | 1 | 2>;
 
+/** The saved files of a git project (`agentleisure-guard checkpoint` and `undo`). No branch, commit, stash or index is changed. */
+export type Checkpoint = { version: 1; id: string; number: number; created: string; label: string; kind: "manual" | "before-undo"; head: string | null; files: { path: string; mode: string; sha: string }[]; skipped: { path: string; why: string }[] };
+export function createCheckpoint(options?: { cwd?: string; label?: string; now?: number }): Checkpoint;
+export function listCheckpoints(options?: { cwd?: string }): Checkpoint[];
+/** Default: the newest checkpoint that undo did not make itself. Throws, with nothing changed, when it is missing or damaged. */
+export function undoToCheckpoint(options?: { cwd?: string; id?: string | null; now?: number }): { id: string; label: string; restored: string[]; removed: string[]; left: string[]; failed: { path: string; why: string }[]; previous: string; headMoved: boolean };
+
+/** Hard USD caps (`budget.max_session_usd`, `budget.max_daily_usd`). `root`: the project folder; the totals are in .agentleisure/budget-state.json. */
+export type SpendCaps = { session: number | null; day: number | null; rates: Record<string, object> };
+export type TokenUsage = { input?: number; output?: number; cache_read?: number; cache_write_5m?: number; cache_write_1h?: number };
+export function spendCaps(config: { budget?: object } | null): SpendCaps;
+/** `known` is false when the model has no price and rates.default or $5 / $25 per 1M tokens was used. */
+export function usageCost(model: string, usage: TokenUsage, rates?: Record<string, object>): { usd: number; known: boolean };
+export function readSpend(root: string): { version: number; days: Record<string, { usd: number; calls: number }>; sessions: Record<string, { usd: number; calls: number }> };
+export function recordSpend(root: string, call: { session?: string; model?: string | null; usage?: TokenUsage | null; usd?: number | null; rates?: Record<string, object>; now?: number }): { usd: number; known: boolean; spent: { session: number; day: number } };
+export function resetSpend(root: string, options?: { scope?: "session" | "day" | "all"; session?: string | null; now?: number }): void;
+/** Reads what the transcript gained and says whether a cap is reached; null when none is. */
+export function spendVerdict(event: { session_id?: string; transcript_path?: string }, options: { config: object; root: string; now?: number }): { scope: "session" | "day"; spent: number; cap: number; reason: string } | null;
+
+/** The Team Hub. Keys come from AGENTLEISURE_TEAM_KEY and AGENTLEISURE_LICENSE_KEY, the address from AGENTLEISURE_HUB_URL. */
+type HubOptions = { env?: Record<string, string | undefined>; fetch?: typeof fetch; timeoutMs?: number };
+/** What is sent of `report --summary --json` or `proof --json`: counts, times, verdict and digest. null for anything else. */
+export function snapshotBody(raw: unknown): Record<string, unknown> | null;
+export function pushSnapshot(source: unknown, options: HubOptions & { actor: string; repo: string }): Promise<Record<string, unknown>>;
+export function pullPolicy(options?: HubOptions & { cwd?: string; force?: boolean; now?: number }): Promise<{ status: "none" | "differs" | "done"; revision: number; files: { file: string; status: "created" | "unchanged" | "replaced" | "differs"; backup?: string }[] }>;
+export function runTeam(argv?: string[], options?: { cwd?: string; env?: Record<string, string | undefined>; now?: number; fetch?: typeof fetch; out?: (text: string) => unknown; err?: (text: string) => unknown }): Promise<0 | 1 | 2>;
+
 export type LicenseTier = "pro" | "team";
 export const LICENSE_TIERS: readonly LicenseTier[];
 /** `tier` is "free" whenever `valid` is false. `reason`: missing, malformed, no_public_key, bad_signature, not_yet_valid, expired; online also

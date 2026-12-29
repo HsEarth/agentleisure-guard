@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseYaml } from "./presets.mjs";
 
-export { PRESETS, PRESET_NAMES, TASK_PRESETS, parseYaml, renderPresetYaml } from "./presets.mjs";
+export { AGENT_NEXT_STEPS, AGENT_PRESETS, AGENT_PRESET_NAMES, PRESETS, PRESET_NAMES, TASK_PRESETS, parseYaml, renderPresetYaml } from "./presets.mjs";
 
 export const MODES = ["observe", "warn", "enforce"];
 
@@ -21,6 +21,10 @@ export const DEFAULTS = {
     loop: { repeats: 4, error_repeats: 4 },
     // A warning (console and journal, never a refusal) once the session has sent this many tokens again per token of output. null: off.
     max_context_replay_ratio: null,
+    // Hard caps of the hook (spend-killswitch.mjs), also as maxSessionUsd and maxDailyUsd. null: off. Once one is reached every tool call is
+    // refused, in every mode. session_usd and day_usd above are the gateway's and follow budget.mode.
+    max_session_usd: null, max_daily_usd: null,
+    rates: {}, // the same as prices, for those caps; default: { input, output } is for models without a price
     prices: {}, // extra or overriding $/1M token prices: { model-id: { input, output, cache_write_5m, cache_write_1h, cache_read } }
   },
   secrets: {
@@ -40,6 +44,9 @@ export const DEFAULTS = {
   // Changes to the guard's own files (hook config, agentleisure.yaml, the guard's code) always need a person, in every mode.
   // allow: paths the agent may change anyway, for example the source folder of a project that develops a hook.
   anti_tamper: { allow: [] },
+  // Copies the hook makes before a call changes files, for `undo --last`: at most this many and this much for one project, the oldest go first.
+  // enabled: false (or snapshots: off) stops them.
+  snapshots: { enabled: true, max_count: 100, max_total_mb: 25 },
   // Destructive SQL and database calls always need a person. mode: enforce in this section refuses them instead; the
   // top-level mode does not, so a file written before this section existed decides as it did.
   sql_guard: { mode: null },
