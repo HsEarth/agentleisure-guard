@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.1 — docs only
+
+- Added a Quick start and a summary of the main features to the README, expanded the `team push` and `team pull` documentation, removed redundant translated sections and updated version wording.
+- Updated the npm description, homepage and keywords. No changes to guard behavior.
+
 ## 0.9.0
 
 - **Red-team bypass hardening:** catches chained commands (`&&`, `||`, `;`, `|`, `$(...)`, backticks), inline interpreters (`python -c`, `node -e`, `bash/sh -c`, `pwsh/powershell -Command`), base64/eval/`iex` obfuscation, PowerShell destructive/env-exfil commands, and indirect `.env`/`~/.ssh` reads/copies/uploads with 0 false positives on the ordinary-command suite.
