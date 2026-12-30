@@ -1,0 +1,37 @@
+name: Publish to MCP Registry
+
+# Manual only. Publishes server.json metadata to the official MCP Registry.
+# It does not publish anything to npm or PyPI.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    if: github.repository == 'HsEarth/agentleisure-guard' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Install mcp-publisher v1.8.62
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/mcp-publisher_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            https://github.com/modelcontextprotocol/registry/releases/download/v1.8.62/mcp-publisher_linux_amd64.tar.gz
+          echo "5cde7ce9e8a4e5e0829d654ad51a93daf745346d359f3f14631ff8a6611e1420  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" mcp-publisher
+
+      - name: Publish server.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish --skip-existing

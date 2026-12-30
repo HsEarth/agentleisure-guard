@@ -1,0 +1,12 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.HsEarth/agentleisure-guard",
+  "title": "AgentLeisure Guard",
+  "description": "Local MCP gateway requiring approval for destructive calls and blocking secret leaks.",
+  "repository": {
+    "url": "https://github.com/HsEarth/agentleisure-guard",
+    "source": "github"
+  },
+  "version": "0.10.1",
+  "websiteUrl": "https://agentleisure.com/mcp-gateway"
+}
