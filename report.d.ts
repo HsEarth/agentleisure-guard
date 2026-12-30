@@ -31,7 +31,11 @@ export function securitySummary(entries: JournalLine[], window?: ReportWindow & 
   replayRatio: number | null; contextBloat: ContextBloat | null;
   rules: { rule: string; deny: number; ask: number; recorded: number; total: number }[];
   targets_total: number; targets: { target: string; deny: number; ask: number }[];
-  recent: { time: string | null; tool: string; decision: "deny" | "ask"; rule: string | null; target: string; reason: string }[];
+  recent: { time: string | null; tool: string; decision: "deny" | "ask"; rule: string | null; target: string; reason: string;
+    /** What the rule stands for, in one sentence, or "". */
+    meaning: string;
+    /** Only for a sequence rule: its name, and the earlier call that made it fire. */
+    sequence_rule?: string; earlier?: string }[];
 };
 /** Runs `agentleisure-guard report` with these arguments. Exit codes: 0 done, 1 no journal or nothing to report, 2 wrong option,
  *  3 --fail-on found such calls. */

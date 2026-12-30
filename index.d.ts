@@ -250,3 +250,15 @@ export function licenseStatus(options?: { env?: Record<string, string | undefine
 export function signLicense(license: { id: string; tier: LicenseTier; seats?: number; expiresAt: string | number | Date; issuedAt?: string | number | Date }, privateKey: import("node:crypto").KeyLike): string;
 /** Runs `agentleisure-guard license`. Exit codes: 0 valid, or status without a key; 1 not valid; 2 wrong option. */
 export function runLicense(argv?: string[], options?: { env?: Record<string, string | undefined>; now?: number; fetch?: typeof fetch; out?: (text: string) => unknown; err?: (text: string) => unknown }): Promise<0 | 1 | 2>;
+
+/** A call that waits, or waited, for the owner of this machine (approval.mode: local). */
+export type LocalApproval = { id: string; hash: string; tool: string; call: string; more: number; cwd: string; rule: string | null; reason: string; source: string;
+  session: string | null; minutes: number; created: number; expires: number; state: "pending" | "approved" | "denied" | "used" | "expired" };
+/** The requests in a folder, newest first. Reading only: a person answers in a terminal. */
+export function listApprovals(dir: string, now?: number): LocalApproval[];
+/** What a sequence rule can name in `after` and `then`, next to "tool:<name>". */
+export type SequenceAction = "secret_read" | "database_read" | "download" | "run_file" | "network" | "external_post" | "git_push";
+export const SEQUENCE_ACTIONS: Readonly<Record<SequenceAction, Readonly<{ now: string; past: string }>>>;
+export const SEQUENCE_PRESETS: Readonly<Record<"secret-then-network" | "download-then-run" | "database-then-post", Readonly<Record<string, unknown>>>>;
+/** Reads the `sequences` section of agentleisure.yaml. A rule with a mistake is left out and named in `problems`. */
+export function readSequences(section: unknown): { rules: Record<string, unknown>[]; problems: string[] };

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.0
+
+- **Local approvals:** with `approval.mode: local` a risky call waits as a file on your machine, and `approvals`, `approve <id>` and `deny <id>` answer it. No key and no Telegram. A yes covers one exact call, once, and runs out. The MCP gateway has it with `--approvals local`. The hook refuses calls that touch the approvals folder or run the two commands; this part is always on.
+- **Sequence rules:** `sequences` in `agentleisure.yaml` refuses or questions a call because of an earlier one of the same session. Three presets: `secret-then-network`, `download-then-run`, `database-then-post`. Off by default. The journal and the report name the earlier call.
+- **Local decision API:** the gateway answers `POST /agentleisure/decide` with allow, deny or review. `adapters/python` has a client for LangChain, OpenAI Agents SDK and AutoGen, standard library only, that refuses when the gateway cannot be asked.
+- **Report:** each denied or asked call says what its rule stands for and why it fired. `--all` lists every one of them, not only the latest ten.
+- `doctor` recognises the presets of `init --preset claude-code`, `cursor`, `codex` and `openclaw` (it said "none").
+- No command prints a short usage. An unknown command names the closest one and ends with exit code 2, as before. `--help` still prints everything.
+- README: what the guard is not (a sandbox), and that `license verify` needs `--online` or your own copy of the public key.
+
 ## 0.9.1 — docs only
 
 - Added a Quick start and a summary of the main features to the README, expanded the `team push` and `team pull` documentation, removed redundant translated sections and updated version wording.

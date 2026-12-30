@@ -3,9 +3,11 @@
 //   OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1      (tools that call the OpenAI API directly)
 // Requests and streamed responses pass through unchanged; usage is read on the way and priced; the Budget Gate
 // refuses a call in enforce mode when the session or day budget is spent or the agent is looping.
+// POST /agentleisure/decide answers whether a tool call may run (decide.mjs); nothing under /agentleisure/ is ever passed on.
 import { createServer } from "node:http";
 import { createSecretRedactor, redactorFor } from "../agent-guard.mjs";
 import { modeOf } from "./config.mjs";
+import { DECIDE_PATH, handleLocal } from "./decide.mjs";
 import { Ledger, StreamUsage, costOf, detectLoop, signatureOf, usageFromJson } from "./budget.mjs";
 import { bloatReason, replayLimit } from "./context.mjs";
 import { journal as writeJournal } from "./journal.mjs";
@@ -49,6 +51,7 @@ export async function startGateway(config, { log = message => process.stderr.wri
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const raw = Buffer.concat(chunks);
+    if (handleLocal(req, res, raw, { config, journal: entry => writeJournal(config.journal, entry, entry.session ? redactorOf(entry.session) : null) })) return;
     const { provider, target } = route(req.url ?? "/", config);
     const session = fixedSession ?? String(req.headers["x-claude-code-session-id"] ?? req.headers["x-agentleisure-session"] ?? process.env.AGENTLEISURE_SESSION ?? started);
     const redact = redactorOf(session);
@@ -146,6 +149,7 @@ export async function startGateway(config, { log = message => process.stderr.wri
 
   return new Promise(resolve => server.listen(config.gateway.port ?? 0, config.gateway.host ?? "127.0.0.1", () => {
     const { port } = server.address();
-    resolve({ server, port, url: `http://${config.gateway.host ?? "127.0.0.1"}:${port}`, ledger, close: () => new Promise(done => { server.close(() => done()); server.closeAllConnections?.(); }) });
+    const url = `http://${config.gateway.host ?? "127.0.0.1"}:${port}`;
+    resolve({ server, port, url, decideUrl: `${url}${DECIDE_PATH}`, ledger, close: () => new Promise(done => { server.close(() => done()); server.closeAllConnections?.(); }) });
   }));
 }

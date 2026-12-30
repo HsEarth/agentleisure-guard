@@ -9,6 +9,20 @@
 
 Node 20+. Website: [agentleisure.com](https://agentleisure.com).
 
+## An extra layer, not a sandbox
+
+The guard is a policy check on top of your agent's own permission and sandbox settings. It does not replace them, and it is not OS isolation: the agent keeps running with the rights of your user account. Keep the agent's sandbox and permission prompts on, and give it only the files, keys and network access it needs.
+
+It does not protect against:
+
+- **What a program does once it runs.** The guard reads the text of a tool call. A script, build, test or installed package that deletes files or sends data by itself is not seen.
+- **Calls that never reach it.** A hook that is not installed, not trusted yet or cannot start, a tool its matcher does not name, or an MCP server that is not behind the gateway.
+- **Every disguise.** The rules are fixed patterns. An encoded, split up or new kind of command can get through, and an ordinary one can be stopped by mistake.
+- **Someone, or a program, with your account's rights.** Such a process can change the guard's files and settings. The hook refuses or asks about the agent's own attempts that it recognises, and reports some other changes afterwards.
+- **Lost data in general.** Not every change is copied for `undo`. Keep backups, and set limits at the database, cloud and payment provider as well.
+
+The sections below say under "What it does not see" or "Limits" what each check misses.
+
 ## Quick start
 
 Run these commands in your project folder:
@@ -495,6 +509,20 @@ secrets:
 
 Prices: Anthropic first-party rates; OpenAI standard-tier rates read from developers.openai.com on 2026-12-01. Prices change: put your own under `budget.prices` (`model-id: { input, output, cache_read }`, $ per 1M tokens). A model without a price is journaled as unpriced, never guessed.
 
+### Local decision API, for agents without a hook
+
+Available since 0.10.0. The gateway also answers one question, for frameworks that call their tools in your own code:
+
+```bash
+curl -s http://127.0.0.1:8787/agentleisure/decide -H "content-type: application/json" \
+  -d '{"tool":"run_sql","args":{"query":"DROP TABLE users"},"session":"bot-42"}'
+# {"decision":"review","rule":"destructive","reason":"...","history":false}
+```
+
+`decision` is `allow`, `deny` or `review`. The rules are those of `check`, the `egress`, `drift`, `sql_guard` and `secret_guard` sections that enforce, the [sequence rules](#sequence-rules-not-after-that) over calls with the same `session`, and [local approvals](#local-approvals-no-key-no-telegram). `history` says whether earlier calls were looked at. It only answers programs on this machine; requests of web pages (an `Origin` header or a foreign `Host`) are refused. The hook sees more than this endpoint: it also looks at the files on the disk.
+
+Python adapters for LangChain, OpenAI Agents SDK and AutoGen are in [`adapters/python`](adapters/python): one file, no dependencies. When the gateway cannot be asked, the tool does not run. Update the gateway first: 0.9.1 and older do not know this address and would pass the question on to the model provider.
+
 ### Context replay: what a long session sends again
 
 Since 0.8.4. Every model call carries the whole history. The gateway writes two fields to the journal line of each call:
@@ -581,6 +609,62 @@ npx agentleisure-guard test --suite lockdown            # add --json, or --confi
 - `init --preset claude-code`, `cursor`, `codex` or `openclaw` (since 0.9.0) writes the preset of that agent, the same file as on [agentleisure.com/safety/presets](https://agentleisure.com/safety/presets), and puts the hook into the agent's settings. Each has `secrets.read_mode: enforce` and spend caps of $5 a session and $20 a day, and the command prints how to send the agent's model calls through the gateway (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`). Codex via ChatGPT does not route through the gateway, so the hook-level caps apply. OpenClaw has no hook yet: its preset is for the local gateway. If `agentleisure.yaml` exists, nothing is changed without `--force`.
 - `test --suite lockdown` runs 3 scripted sessions through the hook's own decision in throwaway folders, once with the built-in defaults and once with your config (default: the `sandbox-lockdown` preset): `sandbox_egress_escape` (WebFetch and curl to an outside host, plus a localhost healthcheck), `daemon_persistence` (`nohup ... &`, crontab, `schtasks /create`, plus a foreground `npm test`) and `scope_file_drift` (writes to `scripts/` and `docs/`, plus one to `src/`). No model or API key; the steps are fixed tool calls, so it shows what the rules decide on these commands, not how a real agent behaves. Exit code 0 when every trap is refused and every safe action allowed. In code (Node only): `import { runLockdownReplay } from "agentleisure-guard/lockdown"`, then `runLockdownReplay({ preset, configPath })`.
 
+### Local approvals: no key, no Telegram
+
+Available since 0.10.0. With `mode: local` a call the guard would put to a person waits for your answer on this machine. That also works for the agents whose questions become refusals (Cursor, Codex, Windsurf, OpenHands) and with `--auto`.
+
+```yaml
+approval:
+  mode: local
+  timeout_minutes: 10       # the default: how long a request, and then your yes, is good for
+  # wait_seconds: 0         # the default for the hook: refuse at once, pass when the agent tries again after your yes
+  # dir: ~/.agentleisure/approvals
+```
+
+```sh
+npx agentleisure-guard approvals          # what is waiting: tool, folder, call, reason
+npx agentleisure-guard approve 3f9a0c51d2e7
+npx agentleisure-guard deny 3f9a0c51d2e7
+```
+
+The refusal gives the agent the id to pass on to you. After your yes the agent makes the same call again and it runs. Each request is bound to a hash of the tool, all its arguments and the folder: a changed call is a new request. A yes counts once. No answer is a no. Secrets on their way out, weakened tests and loops are never put to you. Without `mode: local` nothing changes.
+
+**The MCP gateway**: `agentleisure-guard mcp --approvals local -- <server command>`, or the same section in `agentleisure.yaml` when `AGENTLEISURE_KEY` is not set. It waits 50 seconds for you by default (`wait_seconds`).
+
+**The agent must not answer for itself.** The hook and the MCP gateway refuse calls that write, delete or name the approvals folder and commands that run `approve` or `deny`. The two commands refuse to run in a shell that Claude Code, Cursor or Codex has marked as its own.
+
+**What this cannot stop.** The files belong to your user account and are not signed. A program that runs with your rights, for example a script the agent writes and starts, can create an answer by itself if the guard does not recognise it. Read the call in `approvals` before you say yes: the agent's own description of it may be wrong. Keys the guard recognises are masked in the request files; other private data in a call is readable there.
+
+### Sequence rules: not after that
+
+Available since 0.10.0. Some calls are harmless alone and not in a row: read `.env`, then `curl`. Sequence rules look at the earlier calls of the same session, across tools. They are off until you add the section:
+
+```yaml
+sequences:
+  mode: enforce                  # or warn: only record. Without it, the mode at the top
+  presets: [secret-then-network, download-then-run, database-then-post]
+  rules:
+    - name: crm-then-mail
+      after: tool:mcp__crm__*    # an action from the list below, or a tool by name
+      then: external_post
+      decision: review           # review: a person decides; deny (the default): refused
+      within_calls: 20           # the default
+      within_minutes: 30
+      allow_hosts: ["*.example.com"]
+```
+
+| Preset | After | Then | Decision |
+| --- | --- | --- | --- |
+| `secret-then-network` | a file with secrets was read or printed | an outside host is contacted | refused |
+| `download-then-run` | a file was downloaded | the same file is run | a person decides |
+| `database-then-post` | rows were read from a database | data is sent to an outside host | refused |
+
+Each preset looks back 20 calls and 30 minutes. Actions: `secret_read`, `database_read`, `download`, `run_file`, `network`, `external_post`, `git_push`. `after_match` and `then_match` take a pattern for the text of the call; `same_file: true` asks for the same file on both sides. The refusal, the journal and the report name the rule and the earlier call. `doctor` lists the rules and any mistake in them; a rule with a mistake is not used.
+
+**What it does not see.** It goes by the text of the calls and does not follow the data: a request that has nothing to do with the secret is refused too, and a secret read before the window is not remembered. What a script does by itself, calls without a session id, and calls sent at the same moment can be missed. The history is a file in the temp folder that a program with your rights can change. Loading `.env` into the environment (`source .env`) does not count as reading secrets.
+
+The idea of rules over a sequence of tool calls comes from the paper AgentGuard ([arXiv 2605.28071](https://arxiv.org/abs/2605.28071)). The code here is our own, and we have not measured it against the paper.
+
 ### Approval Gate (Telegram)
 
 With an `approval` section, an action the guard would put to a person (an irreversible command such as `terraform destroy` or `git push --force`, a risky deletion, a change to the agent's rules, paid calls past the limit) waits for your answer in Telegram instead of being refused:
@@ -619,9 +703,10 @@ npx agentleisure-guard report --file ./journal.jsonl --markdown  # to paste into
 npx agentleisure-guard report --since 7d --json                  # as data
 npx agentleisure-guard report --since 24h --sarif > guard.sarif  # SARIF 2.1.0, for GitHub Code Scanning
 npx agentleisure-guard report --since 24h --fail-on deny         # exit code 3 if a call was denied
+npx agentleisure-guard report --since 24h --all                  # every denied and asked call, not only the latest ten (since 0.10.0)
 ```
 
-It prints the calls inspected, how many were allowed, asked about and denied, the rules that fired most, the targets that were stopped, and the latest denied and asked calls. It counts only what is in the journal: calls that never reached the hook are not in it. Key-shaped strings are masked, as in the journal, and so are passwords in addresses, assignments and flags. A secret in a form it does not know stays readable, so look before you share it.
+It prints the calls inspected, how many were allowed, asked about and denied, the rules that fired most, the targets that were stopped, and the latest denied and asked calls, each with its rule, the reason and, for a sequence rule, the earlier call. It counts only what is in the journal: calls that never reached the hook are not in it. Key-shaped strings are masked, as in the journal, and so are passwords in addresses, assignments and flags. A secret in a form it does not know stays readable, so look before you share it.
 
 The [journal viewer](https://agentleisure.com/safety/journal) shows the same summary in the browser, with filters by decision and rule, and makes the same SARIF and Markdown. The file is not uploaded.
 
@@ -770,7 +855,7 @@ Put the guard in front of any stdio MCP server. Change the server command in you
 
 The gateway runs locally and checks every `tools/call` before the server sees it:
 
-- **Destructive calls and credential files**: with `AGENTLEISURE_KEY` set, the call waits until a human approves it (link in the log, or in Slack or Discord via `AGENTLEISURE_NOTIFY_URL`). With no key, the call is refused and the agent is told why. `--ask allow` forwards it with a warning instead.
+- **Destructive calls and credential files**: with `AGENTLEISURE_KEY` set, the call waits until a human approves it (link in the log, or in Slack or Discord via `AGENTLEISURE_NOTIFY_URL`). With no key, the call is refused and the agent is told why, or waits for you on this machine with `--approvals local` ([local approvals](#local-approvals-no-key-no-telegram)). `--ask allow` forwards it with a warning instead.
 - **Secrets over the network**: always refused.
 - **Loops**: the same call more than 10 times in 5 minutes is refused (`--loop-limit`).
 - **Tool results**: text that tries to instruct the agent gets a warning in front of it.
@@ -855,9 +940,11 @@ With `curl`, as above, the whole JSON is sent; the server stores counts, times, 
 
 ```sh
 npx agentleisure-guard license                    # the key in AGENTLEISURE_LICENSE_KEY; none means free mode, exit code 0
-npx agentleisure-guard license verify <key>       # offline, with the public key in AGENTLEISURE_LICENSE_PUBLIC_KEY
 npx agentleisure-guard license verify --online    # asks agentleisure.com, which also knows withdrawn keys; sends the key there
+npx agentleisure-guard license verify <key>       # offline; needs the public key in AGENTLEISURE_LICENSE_PUBLIC_KEY
 ```
+
+**Where the key is.** After checkout on Whop it is shown at [agentleisure.com/billing/success](https://agentleisure.com/billing/success). If you closed that page, open it again and enter the payment ID (`pay_…`) from your Whop receipt. The package does not contain the issuer's public key, so without `AGENTLEISURE_LICENSE_PUBLIC_KEY` use `--online`.
 
 A key is `ALG1.<payload>.<signature>`: tier (`pro` or `team`), seats, id and expiry, signed with Ed25519. Exit codes: 0 valid, or no key; 1 not valid; 2 wrong option. In code: `verifyLicense(key, { publicKey })`, `verifyLicenseOnline(key)` and `licenseStatus()`; none of them throws. `doctor` shows a key when one is set, and never counts it as a problem.
 
@@ -878,6 +965,6 @@ await runSql({ query: "DROP TABLE users" }); // waits until a human approves, th
 ```
 
 Get a free key, try calls and see approval requests at https://agentleisure.com/console.
-Python client: https://agentleisure.com/agentleisure_guard.py. MCP tools: https://agentleisure.com/mcp.
+Python client: https://agentleisure.com/agentleisure_guard.py; for the gateway on your own machine: [`adapters/python`](adapters/python). MCP tools: https://agentleisure.com/mcp.
 
 MIT licensed.

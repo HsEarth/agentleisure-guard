@@ -63,6 +63,9 @@ export const DEFAULTS = {
   // true, or { mode, allow_test_runners: [exact commands], writable_scratch_dirs: [folders], source_paths: [never scratch] }: files change
   // through the edit tools only, not through python -c, sed -i, heredocs, tee or redirects.
   write_boundary: null,
+  // "After A, refuse or review B" over the calls of one session (hook and /agentleisure/decide), off until configured. { mode, presets: [names],
+  // rules: [{ name, after, then, decision, within_calls, within_minutes, after_match, then_match, same_file, allow_hosts }] }
+  sequences: null,
   per_call_cap_usd: null, // short for spend_vault.max_per_call_usd; with both the lower one counts
   action_ttl_sec: null, // short for action_ttl.max_age_ms, in seconds; with both the lower one counts
 };

@@ -11,7 +11,8 @@ import { REDACTIONS, classifyCall, enforces, protectedFile } from "./agent-guard
 import { AGENTS, GUARD_HOOK, hookMap } from "./agents.mjs";
 import { matcherCovers } from "./audit-core.mjs";
 import { DEFAULTS, MODES, PRESETS, TASK_PRESETS, parseYaml } from "./gateway/config.mjs";
-import { lintYaml } from "./gateway/presets.mjs";
+import { AGENT_PRESETS, AGENT_TITLES, lintYaml } from "./gateway/presets.mjs";
+import { readSequences } from "./gateway/sequence-rules.mjs";
 import { replayLimit } from "./gateway/context.mjs";
 import { journalOff } from "./gateway/journal.mjs";
 import { describeLicense, licenseStatus } from "./license.mjs";
@@ -112,11 +113,15 @@ const at = (map, path) => path.split(".").reduce((node, key) => (isMap(node) ? n
 
 /** The preset a config follows: { name, exact, differs: [paths] }. `name` is null for one that follows none. */
 export function activePreset(config, source = "") {
-  const all = { ...PRESETS, ...TASK_PRESETS };
+  const all = { ...PRESETS, ...TASK_PRESETS, ...AGENT_PRESETS };
   const differs = name => leaves(all[name]).filter(([path, item]) => JSON.stringify(at(config, path)) !== JSON.stringify(item)).map(([path]) => path);
-  const exact = Object.keys(all).filter(name => !differs(name).length).sort((a, b) => leaves(all[b]).length - leaves(all[a]).length)[0];
+  // init writes the name into the first lines: "preset: standard", or "preset for Claude Code" for the preset of an agent.
+  const title = /^#.*\bpreset for ([\w ]+?)\s*$/m.exec(source)?.[1];
+  const named = /^#.*\bpreset:\s*([\w-]+)/m.exec(source)?.[1] ?? Object.keys(AGENT_TITLES).find(name => AGENT_TITLES[name] === title);
+  // Two agents can have the same settings; then the name in the file decides.
+  const size = name => leaves(all[name]).length;
+  const exact = Object.keys(all).filter(name => !differs(name).length).sort((a, b) => size(b) - size(a) || Number(b === named) - Number(a === named))[0];
   if (exact) return { name: exact, exact: true, differs: [] };
-  const named = /^#.*\bpreset:\s*([\w-]+)/m.exec(source)?.[1];
   return named && Object.hasOwn(all, named) ? { name: named, exact: false, differs: differs(named) } : { name: null, exact: false, differs: [] };
 }
 
@@ -137,6 +142,9 @@ function checkConfig(add, root, home) {
     if ((config.secrets?.redaction ?? null) !== null && !REDACTIONS.includes(config.secrets.redaction)) problems.push(`secrets.redaction has to be ${REDACTIONS.join(" or ")}`);
     const ratio = config.budget?.max_context_replay_ratio ?? config.budget?.maxContextReplayRatio ?? null;
     if (ratio !== null && replayLimit(config.budget) === null) problems.push("budget.max_context_replay_ratio has to be a number above 0");
+    const approvalMode = isMap(config.approval) ? config.approval.mode ?? null : null;
+    if (approvalMode !== null && !["local", "telegram", "off", false].includes(approvalMode)) problems.push("approval.mode has to be local, telegram or off");
+    problems.push(...readSequences(config.sequences).problems);
     add("config-parse", problems.length ? "fail" : "ok", problems.length ? `${label}: ${problems.slice(0, 5).join("; ")}${problems.length > 5 ? `; and ${problems.length - 5} more` : ""}` : `${label} parses`,
       problems.length ? "The guard skips what it cannot read, so a rule may be off." : undefined);
     const unknown = [...Object.keys(config).filter(key => !Object.hasOwn(DEFAULTS, snake(key)) && !EXTRA_KEYS[""].includes(key)),
@@ -155,6 +163,9 @@ function checkConfig(add, root, home) {
   if (config.egress?.deny_all === true || hosts) add("egress", modeOf("egress") === "enforce" ? "ok" : "info", `egress: ${modeOf("egress") === "enforce" ? "refuses" : `only records (${modeOf("egress")})`} hosts outside a list of ${hosts}`);
   else add("egress", isMap(config.egress) ? "warn" : "info", isMap(config.egress) ? "egress: the section is there but has no allow_hosts and no deny_all, so it is off" : "egress: off (opt-in), every host is allowed", isMap(config.egress) ? "Set egress.allow_hosts or egress.deny_all: true." : undefined);
   add("sql_guard", "ok", `sql_guard: destructive SQL ${enforces(config.sql_guard) ? "is refused" : "asks a person"}`);
+  const { rules } = readSequences(config.sequences);
+  if (config.sequences) add("sequences", rules.length ? "ok" : "warn", rules.length ? `sequences: ${rules.length} rule${rules.length === 1 ? "" : "s"} (${rules.map(rule => rule.name).slice(0, 6).join(", ")}), ${modeOf("sequences") === "enforce" ? "enforced" : `recorded only (${modeOf("sequences")})`}` : "sequences: the section is there but has no usable rule, so it is off", rules.length ? undefined : "Name a preset or a rule in sequences.");
+  if (config.approval?.mode === "local") add("approvals", "ok", "approval: local, questions wait for \"agentleisure-guard approve <id>\" on this machine");
   const keyPlaces = listOf(config.secret_guard?.allow).length;
   add("secret_guard", "ok", `secret_guard: sending secrets is refused, a key written into a file ${enforces(config.secret_guard) ? "too" : "asks a person"}${keyPlaces ? ` (${keyPlaces} exception${keyPlaces === 1 ? "" : "s"})` : ""}`);
   return config;

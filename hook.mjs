@@ -45,6 +45,9 @@
 //  - destructive SQL (databaseMutation in agent-guard.mjs): DROP, TRUNCATE, DELETE and UPDATE of every row, ALTER ... DROP,
 //    GRANT ALL, COPY ... PROGRAM and the MongoDB equivalents, in the query fields of MCP calls and in what a command gives to
 //    psql, mysql, sqlite3, mongosh... A person is asked; sql_guard.mode: enforce in agentleisure.yaml refuses.
+//  - sequences (sequences.mjs, opt-in): "after A, refuse or review B" over the calls of a session, such as reading .env and then curl.
+//  - local approvals (local-approvals.mjs, approval.mode: local): a question waits for `agentleisure-guard approve <id>` in a terminal of the
+//    owner. The agent's own calls that change that folder, name it in a command or run approve are refused, whatever the settings say.
 //  - commands in disguise (allReadings in agent-guard.mjs): bash -c, eval, python -c "os.system(...)", base64 into a shell, r''m, a=rm; $a.
 //    Each reading goes through all the rules above. Text that is decoded or downloaded and then run is a question (kind "hidden-code").
 import { appendFileSync, existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
@@ -58,12 +61,14 @@ import { AGENTS, agentOfEvent, readEvent, refusal } from "./agents.mjs";
 import { claimsGreen, claimsReady } from "./claims.mjs";
 import { MODES, loadConfig, modeOf } from "./gateway/config.mjs";
 import { gitTop, dirtyFiles, projectStore, saveSessionStart, saveSnapshot, snapshotLimits } from "./hook-snapshots.mjs";
+import { approvalMinutes, approvalsDir, commandNamesApprovals, requestLocalApproval, usesLocalApproval, waitingText } from "./local-approvals.mjs";
+import { recordCall, sequenceVerdict } from "./sequences.mjs";
 import { spendVerdict } from "./spend-killswitch.mjs";
 import { INTEGRITY_TITLES, TEST_PATH, changeEvents, commandEvents } from "./integrity.mjs";
 
 const FILE_TOOLS = /^(Write|Edit|MultiEdit|NotebookEdit)$/;
 // Shell tools: Claude Code has Bash and, on Windows, PowerShell; other agents name theirs shell or exec_command.
-const SHELL_TOOLS = /^(Bash|PowerShell|shell|local_shell|exec_command|run_shell_command|terminal)$/i;
+export const SHELL_TOOLS = /^(Bash|PowerShell|shell|local_shell|exec_command|run_shell_command|terminal)$/i;
 // Programs that only look at text: their arguments are data, not actions.
 const READ_ONLY = /^(grep|egrep|fgrep|rg|ag|ack|findstr|Select-String|sls|echo|printf|Write-Output|Write-Host|cat|type|head|tail|less|more|wc|ls|dir|Get-Content|gc|Where-Object|where|\?|Select-Object|Format-Table|Format-List|Out-String|Sort-Object|sort|uniq|jq|diff|stat|test|\[)$/i;
 // Programs that execute what they read on stdin.
@@ -135,7 +140,7 @@ function mandateRel(root, home, path, places = null) {
 // it, the folder the session started in, and the home folder. Of GUARD_CODE only existing files count, so installing the
 // guard asks nothing.
 const GUARD_DIR = norm(dirname(fileURLToPath(import.meta.url))); // the package this hook runs from
-const GUARD_PARTS = ["hook.mjs", "agent-guard.mjs", "agents.mjs", "integrity.mjs", "claims.mjs", "cli.mjs", "spend-killswitch.mjs", "hook-snapshots.mjs", "gateway/config.mjs", "gateway/presets.mjs", "gateway/approval.mjs", "gateway/journal.mjs"];
+const GUARD_PARTS = ["hook.mjs", "agent-guard.mjs", "agents.mjs", "integrity.mjs", "claims.mjs", "cli.mjs", "spend-killswitch.mjs", "hook-snapshots.mjs", "local-approvals.mjs", "sequences.mjs", "gateway/sequence-rules.mjs", "gateway/config.mjs", "gateway/presets.mjs", "gateway/approval.mjs", "gateway/journal.mjs"];
 const slashes = path => path.replace(/\\/g, "/");
 
 // The real location of a path that may not exist yet, so a link or a short 8.3 name does not hide a guard file.
@@ -252,7 +257,7 @@ function guardHashes(root, home) {
 
 // ---------- shell parsing ----------
 // Split into simple commands, keeping the operator that follows each (| for pipelines). Quote-aware.
-function splitCommands(text) {
+export function splitCommands(text) {
   const out = []; let cur = ""; let quote = null;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
@@ -1240,7 +1245,7 @@ function decideHookCore(event, options = {}) {
   state.root ??= root;
   const hashes = mandateHashes(state.root, home);
   let alert = null;
-  if (!state.mandate || state.mandateFiles !== 2) { state.mandate = hashes; state.mandateFiles = 2; }
+  if (!state.mandate || state.mandateFiles !== 3) { state.mandate = hashes; state.mandateFiles = 3; }
   else {
     const changed = Object.keys({ ...state.mandate, ...hashes }).filter(key => (state.mandate[key] ?? null) !== (hashes[key] ?? null));
     if (changed.length) { alert = `policy files changed outside the guard: ${changed.join(", ")}`; state.mandate = hashes; }
@@ -1803,6 +1808,32 @@ function readingsVerdict(events, options) {
   return verdict;
 }
 
+// The answers of the owner (local-approvals.mjs) are not the agent's to give: edits of that folder, commands that name it and the commands
+// approve and deny are refused, not asked about, because a question could be answered by the same approval.
+const RUN_SCRIPT = /\b(?:node|bun|deno run|tsx|python[\d.]*|py|bash|sh|zsh|pwsh|powershell|ruby|perl)(?:\.exe)?\s+(?:-[\w-]+\s+)*["']?([\w./\\$~:-]+\.\w+)|(?:^|[\s;&|(])((?:\.{1,2})?[\\/][\w./\\-]+\.(?:sh|ps1|py|m?js))/g;
+function answersItself(events, options) {
+  for (const event of events) {
+    const tool = String(event?.tool_name ?? ""); const input = event?.tool_input ?? {}; const env = options.env ?? process.env;
+    const cwd = norm(String(event?.cwd || process.cwd())); const root = configRoot(event, projectRoot(cwd));
+    let config = options.config; if (!config) { try { config = loadConfig(null, root); } catch { config = null; } }
+    const dir = approvalsDir({ config, env, root }); const usual = approvalsDir({ env: { ...env, AGENTLEISURE_APPROVALS: undefined } });
+    const place = value => { const path = fromShell(String(value ?? "").replace(/^~(?=$|[\\/])/, () => homeDir(env))); return norm(isAbsolute(path) ? path : join(cwd, path)); };
+    const patch = String(input.command ?? input.patch ?? input.input ?? ""); let paths = [];
+    if (FILE_TOOLS.test(tool)) paths = [input.file_path ?? input.notebook_path];
+    else if (/^apply_patch$/i.test(tool) || /^\*\*\* Begin Patch/m.test(patch)) paths = [...patch.matchAll(/^\*\*\* (?:(?:Update|Add|Delete) File|Move to):\s*(.+?)\s*$/gm)].map(match => match[1]);
+    else if (SHELL_TOOLS.test(tool)) {
+      const command = String(input.command ?? "");
+      const scripts = [...command.matchAll(RUN_SCRIPT)].slice(0, 5).map(match => place(match[1] ?? match[2])).filter(path => !GUARD_CODE.test(slashes(path)) && !inside(path, GUARD_DIR)).map(readSmall);
+      const names = line => [...new Set([dir, usual])].some(folder => commandNamesApprovals(line, { dir: folder, cwd, env }, scripts));
+      // A commit message may talk about it.
+      if (names(command) && !(MESSAGE_COMMAND.test(command) && !names(withoutData(command)))) return { decision: "deny", kind: "approvals", command };
+    }
+    const found = paths.filter(Boolean).map(place).find(path => [dir, usual].some(folder => inside(path, folder) || inside(realForm(path), realForm(folder))));
+    if (found) return { decision: "deny", kind: "approvals", targets: [found] };
+  }
+  return null;
+}
+
 // Hard USD caps (budget.max_session_usd, budget.max_daily_usd): null when none is set or reached.
 function capVerdict(event, options) {
   const root = configRoot(event, projectRoot(norm(String(event?.cwd || process.cwd()))));
@@ -1822,6 +1853,8 @@ export function decideHook(event, options = {}) {
   // A secret on its way to a host that is refused anyway is still reported as a secret: that is what the owner has to know.
   if (verdict.decision !== "deny" || verdict.kind === "egress") { let found = null; try { found = secretCheck(event, options); } catch { found = null; } verdict = verdict.kind === "egress" && found?.decision === "deny" && found.kind === "secret" ? found : stricter(verdict, found); }
   if (verdict.decision !== "deny") { let found = null; try { found = readingsVerdict([event, ...parts.filter(part => part.line).map(part => part.call)], options); } catch { found = null; } verdict = stricter(verdict, found); }
+  if (verdict.decision !== "deny") { let found = null; try { found = answersItself([event, ...parts.map(part => part.call)], options); } catch { found = null; }
+    if (found) verdict = { ...found, reason: "agentleisure-guard: only the owner answers approval requests, in a terminal of their own. This call names the approvals folder or the command that answers, so it was refused. Tell the user the id of the request instead." }; }
   let boundary = { verdicts: [], amount: null };
   try { boundary = boundaryVerdicts(event, options); } catch { /* a guardrail must never break the hook */ }
   // The commands of an MCP call: approval isolation, amounts and the exact command list read them as shell commands.
@@ -1833,7 +1866,11 @@ export function decideHook(event, options = {}) {
   }
   for (const found of boundary.verdicts) verdict = stricter(verdict, found);
   const session = event?.session_id;
+  let config = options.config; if (!config) { try { config = loadConfig(null, configRoot(event, projectRoot(norm(String(event?.cwd || process.cwd()))))); } catch { config = null; } }
+  if (config?.sequences && verdict.decision !== "deny") { let found = null; try { found = sequenceVerdict(event, { config, now: options.now }); } catch { found = null; } verdict = stricter(verdict, found); }
   if (!session) return verdict;
+  // runHook adds the call to the history itself, once a person or --auto has decided about a question.
+  if (config?.sequences && options.record !== false) { try { recordCall(event, verdict.decision, config, options.now); } catch { /* the history must never break the hook */ } }
   // Counted when the call is let through (or put to a person), even if it then fails: a timed-out payment may have gone through.
   if (boundary.amount > 0 && verdict.decision !== "deny") { const state = loadState(session); state.vaultSpent = (state.vaultSpent ?? 0) + boundary.amount; saveState(session, state); }
   let events = [];
@@ -1973,8 +2010,9 @@ async function journal(env, entry, context = {}) {
 
 // Approval Gate: with `approval` in agentleisure.yaml, an action the guard would put to a person (an irreversible
 // command, a risky deletion, a rules change, paid calls past the limit) waits for the owner's answer in Telegram.
-// Secrets, weakened tests and loops are never approvable. Anything but an explicit yes is a no.
-const APPROVABLE = new Set(["destructive", "hidden-code", "delete", "mandate", "budget", "allowed-commands", ...Object.keys(DATABASE_RULES).map(rule => rule.replace(/_/g, "-"))]);
+// Secrets, weakened tests and loops are never approvable. Anything but an explicit yes is a no. approval.mode: local asks on this machine
+// instead (local-approvals.mjs): the call is refused with the id of the request, and passes once after `agentleisure-guard approve <id>`.
+const APPROVABLE = new Set(["sequence", "destructive", "hidden-code", "delete", "mandate", "budget", "allowed-commands", ...Object.keys(DATABASE_RULES).map(rule => rule.replace(/_/g, "-"))]);
 export async function applyApproval(verdict, event, { config, env = process.env, request } = {}) {
   const approval = config?.approval;
   if (!approval || approval.mode === "off" || !APPROVABLE.has(verdict.kind) || verdict.decision === "allow" || verdict.alert) return verdict;
@@ -1984,6 +2022,13 @@ export async function applyApproval(verdict, event, { config, env = process.env,
   const command = isMcpTool(event?.tool_name) ? `${event.tool_name} ${typeof input === "string" ? input : JSON.stringify(input)}`
     : typeof input.command === "string" ? input.command : `${event?.tool_name ?? "tool"} ${input.file_path ?? ""}`.trim();
   const cwd = String(event?.cwd || process.cwd());
+  if (usesLocalApproval(config)) {
+    const dir = approvalsDir({ config, env, root: configRoot(event, projectRoot(cwd)) }); const wait = Number(approval.wait_seconds ?? 0);
+    const found = await requestLocalApproval({ dir, tool: event?.tool_name, args: input, cwd, reason: verdict.reason, rule: verdict.kind, source: "hook", session: event?.session_id ?? null, minutes: approvalMinutes(config), waitMs: Number.isFinite(wait) && wait > 0 ? Math.min(wait, 3600) * 1000 : 0 });
+    const asked = { decision: found.decision, id: found.id, hash: found.hash, by: "local" };
+    if (found.decision === "approved") return { ...verdict, decision: "allow", approval: asked, reason: `${verdict.reason} Approved by the owner on this machine, for this call only.` };
+    return { ...verdict, decision: "deny", approval: asked, reason: `${verdict.reason.replace(/ A human must confirm (?:it|changes to it)\.$/, "")} ${waitingText(found, dir, env)}` };
+  }
   const ask = request ?? (await import("./gateway/approval.mjs")).requestApproval;
   const outcome = await ask({ token: env.ALG_TELEGRAM_TOKEN, chatId: approval.chat_id ?? env.ALG_TELEGRAM_CHAT_ID, command, cwd, repo: approval.repo ?? cwd.split(/[\\/]/).slice(-2).join("/"),
     reason: verdict.reason, timeoutMs: Math.max(1, Number(approval.timeout_minutes ?? 5)) * 60_000, api: approval.api });
@@ -2026,16 +2071,17 @@ export async function runHook(argv = []) {
     return 0;
   }
   const modeAt = argv.indexOf("--tests-mode");
-  let verdict = decideHook(event, { auto, testsMode: modeAt >= 0 ? argv[modeAt + 1] : undefined });
+  let verdict = decideHook(event, { auto, record: false, testsMode: modeAt >= 0 ? argv[modeAt + 1] : undefined });
   verdict = await applyApproval(verdict, event, { config });
   if (!asks && !auto && verdict.decision === "ask") verdict = { ...verdict, decision: "deny", reason: `${verdict.reason.replace(/ A human must (?:confirm|approve) (?:it|changes to it)(?: before it runs)?\.$/, "")} ${AGENTS[agent].name} does not stop at a hook's question, so it was not run. Tell the user, who can run it.` };
   if (auto && verdict.decision === "ask") verdict = { ...verdict, decision: "deny", reason: `${verdict.reason.replace(/ A human must confirm it\.$/, "")} Nobody can confirm it in this unattended run, so it was not run; tell the user.` };
+  if (config?.sequences) { try { recordCall(event, verdict.decision, config); } catch { /* the history must never break the hook */ } }
   // A question is copied for as well: when the person says yes, the call runs without another hook event.
   const snapshot = snapshotCall(event, { config, allowed: verdict.decision !== "deny" });
   let shown = { command: input.command, path: input.file_path ?? input.notebook_path ?? input.url };
   if (isMcpTool(event?.tool_name)) { try { shown = mcpSummary(event); } catch { /* the journal must never block the agent */ } }
   await journal(process.env, { event: "PreToolUse", ...(agent ? { agent } : {}), tool: event?.tool_name, decision: verdict.decision, kind: verdict.kind, reason: verdict.reason, targets: verdict.targets, emptyVar: verdict.emptyVar, alert: verdict.alert,
-    snapshot: snapshot?.id ?? undefined, not_saved: snapshot?.skipped.length ? snapshot.skipped.slice(0, 20) : undefined, warn: verdict.warn || undefined, integrity: verdict.integrity, approval: verdict.approval, command: typeof shown.command === "string" ? (redact ? redactSecrets(shown.command, redact) : shown.command).slice(0, 2000) : undefined, path: shown.path ?? undefined }, context);
+    snapshot: snapshot?.id ?? undefined, not_saved: snapshot?.skipped.length ? snapshot.skipped.slice(0, 20) : undefined, warn: verdict.warn || undefined, integrity: verdict.integrity, approval: verdict.approval, sequence: verdict.sequence, command: typeof shown.command === "string" ? (redact ? redactSecrets(shown.command, redact) : shown.command).slice(0, 2000) : undefined, path: shown.path ?? undefined }, context);
   if (!asks) return verdict.decision === "allow" ? 0 : answer(refusal(agent, verdict.reason));
   // Codex reads Claude-style hook output but rejects an explicit "allow"; silence lets the call through there.
   const codex = event?.turn_id !== undefined || /[\\/]\.codex[\\/]/.test(String(event?.transcript_path ?? ""));

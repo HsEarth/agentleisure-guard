@@ -22,6 +22,7 @@
 //   agentleisure-guard checkpoint [label]                       save the files of this git project
 //   agentleisure-guard undo [--last | --list | <id>]            bring them back, or what the hook copied before the last call
 //   agentleisure-guard team push|pull                           the Team Hub: send counts, fetch the team's policy
+//   agentleisure-guard approvals | approve <id> | deny <id>     calls that wait for you on this machine (approval.mode: local)
 //   agentleisure-guard init --preset spend-vault                caps, expiry and approval isolation for an agent that can pay
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, relative } from "node:path";
@@ -52,6 +53,7 @@ const HELP = `agentleisure-guard: hard limits for AI agent tools
         --no-snapshot        do not copy files before a call changes them
         --policy <file>      project rules (default: agentleisure.policy.json in the working directory)
         --observe            block nothing; log what would be stopped and print a summary on exit
+        --approvals local    destructive calls wait for "agentleisure-guard approve <id>" on this machine, no key needed
         --no-agent-tools     do not add agentleisure_policy and agentleisure_ask_human to the server's tools
       Environment:
         AGENTLEISURE_KEY        agent key from agentleisure.com/console: destructive calls wait for one-click approval
@@ -114,12 +116,18 @@ const HELP = `agentleisure-guard: hard limits for AI agent tools
 
   agentleisure-guard gateway [--config <file>] [--port <n>] [--mode observe|warn|enforce]
       Local gateway between the agent and the model APIs: budgets, loops, secret masking.
+      It also answers POST /agentleisure/decide { tool, args, session } with allow, deny or review (Python adapters: adapters/python).
+
+  agentleisure-guard approvals [--all] [--json] | approve <id> | deny <id>
+      Calls that wait for you on this machine, with "approval:" and "  mode: local" in agentleisure.yaml or mcp --approvals local. A yes
+      covers one exact call, once, and runs out. Run approve in a terminal of your own: an agent must not answer for itself.
 
   agentleisure-guard report --summary [--file <journal.jsonl>] [--since 30m|24h|7d|<ISO time>] [--session <id>]
-                            [--markdown|--json|--sarif] [--fail-on deny|ask]
+                            [--markdown|--json|--sarif] [--fail-on deny|ask] [--all]
       Security summary of the local journal: calls inspected, allowed / asked / denied, top rules, targets, latest refusals.
       --file, --since, --markdown, --sarif or --fail-on alone are enough. A bare "report" prints it too, then writes the
       HTML report of the latest session.
+      --all            every denied and asked call with its rule and reason, not only the latest ten
       --sarif          SARIF 2.1.0 for GitHub Code Scanning: denied calls are errors, calls put to a person are warnings
       --fail-on deny   exit code 3 when a call in the window was denied
       --fail-on ask    exit code 3 when a call was denied or put to a person
@@ -160,6 +168,29 @@ const HELP = `agentleisure-guard: hard limits for AI agent tools
   agentleisure-guard policy init|check [file]       create or validate agentleisure.policy.json
 `;
 
+const USAGE = `agentleisure-guard: checks what an AI agent is about to do, before it runs
+
+  npx agentleisure-guard init --preset claude-code   set up the hook (also cursor, codex, openclaw)
+  npx agentleisure-guard doctor                      is the guard switched on here
+  npx agentleisure-guard blast                       what your agent can break on this machine
+  npx agentleisure-guard report                      what was allowed, asked about and denied, and why
+  npx agentleisure-guard approvals                   calls that wait for your answer
+  npx agentleisure-guard undo --last                 take back the last change of the agent
+
+All commands: npx agentleisure-guard --help
+`;
+const COMMANDS = ["mcp", "policy", "undo", "checkpoint", "budget", "team", "blast", "doctor", "audit", "proof", "pr-comment", "hook", "init", "test", "gateway", "report", "defrag", "license", "check", "scan", "approvals", "approve", "deny", "help"];
+// The command a mistyped one is close to: one letter added, left out, changed or swapped, or its beginning.
+function closest(word) {
+  const near = name => {
+    if (word.length > 2 && (name.startsWith(word) || word.startsWith(name))) return true;
+    if (Math.abs(name.length - word.length) > 1) return false;
+    let at = 0; while (at < name.length && name[at] === word[at]) at++;
+    return name.slice(at + 1) === word.slice(at) || name.slice(at) === word.slice(at + 1) || name.slice(at + 1) === word.slice(at + 1) || (name[at] === word[at + 1] && name[at + 1] === word[at] && name.slice(at + 2) === word.slice(at + 2));
+  };
+  return COMMANDS.find(near) ?? null;
+}
+
 const [command, ...rest] = process.argv.slice(2);
 
 if (command === "mcp") {
@@ -181,6 +212,7 @@ if (command === "mcp") {
     else if (flag === "--policy") options.policyPath = flags[++index];
     else if (flag === "--observe") options.observeFlag = true;
     else if (flag === "--no-agent-tools") options.agentTools = false;
+    else if (flag === "--approvals") { options.approvals = flags[++index]; if (options.approvals !== "local") { process.stderr.write("--approvals takes one value: local\n"); process.exit(2); } }
     else if (flag === "--snapshots") options.snapshotDir = flags[++index];
     else if (flag === "--remember-approval") options.rememberApprovalMs = Math.max(0, Number(flags[++index]) || 0) * 60_000;
     else if (flag === "--url") url = flags[++index];
@@ -206,6 +238,8 @@ ${HELP}`); process.exit(2); }
     if (options.policy.remember_approval_minutes !== undefined && !flags.includes("--remember-approval")) options.rememberApprovalMs = options.policy.remember_approval_minutes * 60_000;
     process.stderr.write(`[agentleisure-guard] policy: ${policyPath}\n`);
   }
+  // Only the approval section counts here; the other rules of the gateway are in agentleisure.policy.json.
+  try { const { loadConfig } = await import("./gateway/config.mjs"); options.config = loadConfig(null); } catch { options.config = null; }
   options.observe = options.observeFlag === true || options.policy?.observe === true;
   if (options.observe) process.stderr.write("[agentleisure-guard] observe mode: nothing is blocked; calls that would be stopped are logged and summarised on exit\n");
   if (url) {
@@ -284,6 +318,11 @@ The state before this restore is saved as ${result.previous}` : ""}
     for (const item of list) process.stdout.write(`${item.id}  ${item.ts}  ${item.tool}  ${item.items.map(entry => entry.original).join(", ")}
 `);
   } else undoGateway(id);
+} else if (command === "approvals" || command === "approve" || command === "deny") {
+  const { runApprovals } = await import("./local-approvals.mjs"); const { loadConfig } = await import("./gateway/config.mjs"); const { projectRoot } = await import("./hook.mjs");
+  const root = projectRoot(process.cwd()); let config = null; try { config = loadConfig(null, root); } catch { config = null; }
+  const ask = process.stdin.isTTY && process.stdout.isTTY ? async question => { const { createInterface } = await import("node:readline/promises"); const line = createInterface({ input: process.stdin, output: process.stdout }); try { return await line.question(question); } finally { line.close(); } } : null;
+  process.exitCode = await runApprovals(command, rest, { config, root, ask });
 } else if (command === "checkpoint") {
   const { runCheckpoint } = await import("./checkpoint.mjs");
   process.exitCode = runCheckpoint(rest);
@@ -356,7 +395,7 @@ The state before this restore is saved as ${result.previous}` : ""}
   if (opt("--mode")) config.mode = opt("--mode");
   const gw = await startGateway(config);
   process.stdout.write(`agentleisure gateway on ${gw.url} (mode: ${config.mode}${config.source ? `, config: ${config.source}` : ", default config"})\n`
-    + `  Claude Code: ANTHROPIC_BASE_URL=${gw.url}/anthropic\n  OpenAI API:  OPENAI_BASE_URL=${gw.url}/openai/v1\n  journal:     ${config.journal}\n`);
+    + `  Claude Code: ANTHROPIC_BASE_URL=${gw.url}/anthropic\n  OpenAI API:  OPENAI_BASE_URL=${gw.url}/openai/v1\n  decisions:   POST ${gw.decideUrl}\n  journal:     ${config.journal}\n`);
 } else if (command === "report") {
   const { runReport } = await import("./report.mjs");
   process.exitCode = await runReport(rest);
@@ -377,7 +416,10 @@ The state before this restore is saved as ${result.previous}` : ""}
   const result = scanUntrusted(text);
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   process.exitCode = result.risk === "high" ? 2 : result.risk === "medium" ? 1 : 0;
-} else {
-  process.stdout.write(HELP);
-  process.exitCode = command && command !== "help" && command !== "--help" ? 2 : 0;
+} else if (command === "help" || command === "--help" || command === "-h") process.stdout.write(HELP);
+else if (command === undefined) process.stdout.write(USAGE);
+else {
+  const near = closest(command);
+  process.stderr.write(`Unknown command: ${command.replace(/[^\x20-\x7e]/g, "?").slice(0, 60)}${near ? `. Did you mean ${near}?` : ""}\n\n${USAGE}`);
+  process.exitCode = 2;
 }

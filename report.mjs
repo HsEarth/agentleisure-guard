@@ -14,7 +14,7 @@ import { loadConfig } from "./gateway/config.mjs";
 import { bloatLines, contextBloat } from "./gateway/context.mjs";
 import { mask, readJournal } from "./gateway/journal.mjs";
 import { INTEGRITY_TITLES, TEST_PATH } from "./integrity.mjs";
-import { clip, isAction, parseSince, partOf, renderSummaryMarkdown, renderSummaryText, securitySarif as sarifLog, securitySummary, timeOf, what } from "./report-core.mjs";
+import { clip, earlierCall, isAction, parseSince, partOf, renderSummaryMarkdown, renderSummaryText, ruleText, securitySarif as sarifLog, securitySummary, timeOf, what } from "./report-core.mjs";
 
 export { parseSince, renderSummaryMarkdown, renderSummaryText, securitySummary, timeOf };
 /** The denied and asked calls of a journal as a SARIF 2.1.0 log, with the version of this package. */
@@ -115,13 +115,17 @@ function table(headers, rows, empty) {
 const code = text => `<code>${esc(clip(text))}</code>`;
 const badge = decision => `<span class="b ${esc(String(decision).replace(/[^a-z-]/gi, ""))}">${esc(decision)}</span>`;
 
+// Which rule it was and what it stands for; then the reason, and for a sequence rule the earlier call that made it fire.
+const rule = entry => `${esc(entry.kind ?? "")}${entry.sequence?.rule ? ` <code>${esc(clip(entry.sequence.rule, 60))}</code>` : ""}${ruleText(entry.kind) ? `<small>${esc(ruleText(entry.kind))}</small>` : ""}`;
+const why = entry => `${esc(clip(String(entry.reason ?? "").replace(/^agentleisure-guard:\s*/, ""), 800))}${earlierCall(entry.sequence) ? `<small>Because of: ${esc(earlierCall(entry.sequence))}</small>` : ""}`;
+
 export function renderHtml(s) {
   const tile = (label, value, tone = "") => `<div class="tile ${tone}"><div class="v">${esc(value)}</div><div class="l">${esc(label)}</div></div>`;
   const stopped = [...s.blocked, ...s.asked].sort((a, b) => timeOf(a) - timeOf(b));
   const day = s.from ? new Date(s.from).toISOString().slice(0, 10) : "";
   const minutes = s.from && s.to ? Math.max(0, Math.round((s.to - s.from) / 60_000)) : 0;
   const sections = [
-    ["Stopped or put to a person", table(["Time", "Tool", "Decision", "Rule", "Action", "Why"], stopped.map(e => [clock(timeOf(e)), esc(e.tool), badge(e.decision), esc(e.kind ?? ""), code(what(e)), esc(clip(e.reason, 500))]), "Nothing was blocked.")],
+    ["Stopped or put to a person", table(["Time", "Tool", "Decision", "Rule", "Action", "Why"], stopped.map(e => [clock(timeOf(e)), esc(e.tool), badge(e.decision), rule(e), code(what(e)), why(e)]), "Nothing was blocked.")],
     ["Integrity: signs of a fake green", (s.fakeGreen.length ? s.fakeGreen.map(e => `<p class="warn">${esc(clip(e.reason, 800))}</p>`).join("") : "")
       + table(["Time", "Tool", "Sign", "File", "Went through"], s.integrity.map(e => [clock(timeOf(e)), esc(e.tool), esc(INTEGRITY_TITLES[e.kind] ?? e.kind), esc(e.file ?? ""), e.blocked ? "no (blocked)" : "<b>yes</b>"]), "No signs of weakened tests, switched-off linters or bypassed hooks.")
       + (s.doneGate.length ? s.doneGate.map(e => `<p class="warn">Done-gate: ${esc(clip(e.reason, 500))}</p>`).join("") : "")],
@@ -137,11 +141,11 @@ export function renderHtml(s) {
       ...s.warned.filter(e => /^secret/.test(e.kind ?? "")).map(e => [clock(timeOf(e)), esc(e.tool), badge("warn"), esc(clip(e.reason))]),
       ...s.blocked.filter(e => /secret/.test(e.kind ?? "")).map(e => [clock(timeOf(e)), esc(e.tool), badge("deny"), esc(clip(e.reason))]),
     ].sort((a, b) => String(a[0]).localeCompare(String(b[0]))), "No secrets were seen in requests or actions.")],
-    ["Other warnings", table(["Time", "Tool", "Rule", "Action", "Why"], s.warned.filter(e => !/^secret/.test(e.kind ?? "")).map(e => [clock(timeOf(e)), esc(e.tool), esc(e.kind ?? ""), code(what(e)), esc(clip(e.reason))]), "None.")],
+    ["Other warnings", table(["Time", "Tool", "Rule", "Action", "Why"], s.warned.filter(e => !/^secret/.test(e.kind ?? "")).map(e => [clock(timeOf(e)), esc(e.tool), rule(e), code(what(e)), why(e)]), "None.")],
   ];
   const timeline = table(["Time", "Part", "What", "Decision", "Detail"], s.timeline.map(e => {
     const part = partOf(e);
-    const subject = part === "hook" ? (e.event === "Stop" ? "Stop" : e.tool) : part === "budget" ? e.model ?? e.path : e.provider ?? "";
+    const subject = part === "hook" || part === "decide" ? (e.event === "Stop" ? "Stop" : e.tool) : part === "budget" ? e.model ?? e.path : e.provider ?? "";
     const detail = part === "budget" && e.decision === "call" ? `${tokensOf(e.usage).toLocaleString("en-US")} tokens, $${typeof e.usd === "number" ? e.usd.toFixed(4) : "?"}` : what(e) || e.reason || (e.labels ?? []).join(", ");
     return [clock(timeOf(e)), esc(part), esc(subject ?? ""), badge(e.decision ?? ""), code(detail)];
   }), "The journal has no entries for this session.");
@@ -159,7 +163,8 @@ h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:28px 0 8px;padding-bot
 .tile.bad .v{color:var(--red)}.tile.warn .v{color:var(--amber)}
 table{border-collapse:collapse;width:100%;font-size:13px}th,td{text-align:left;vertical-align:top;padding:5px 8px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:500}
 code{font:12px/1.4 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-all}
-.b{font-size:12px;padding:1px 6px;border-radius:4px;background:var(--soft)}.b.deny,.b.block{color:var(--red)}.b.ask,.b.warn,.b.would-deny,.b.would-mask{color:var(--amber)}.b.approved,.b.masked{color:var(--green)}.b.denied,.b.timeout,.b.error{color:var(--red)}
+td small{display:block;margin-top:2px;color:var(--muted)}
+.b{font-size:12px;padding:1px 6px;border-radius:4px;background:var(--soft)}.b.deny,.b.block{color:var(--red)}.b.ask,.b.warn,.b.pending,.b.would-deny,.b.would-mask{color:var(--amber)}.b.approved,.b.masked{color:var(--green)}.b.denied,.b.timeout,.b.error{color:var(--red)}
 p.warn{border-left:3px solid var(--amber);padding:6px 10px;background:var(--soft)}
 details summary{cursor:pointer;margin:28px 0 8px;font-weight:600}
 </style></head><body>
@@ -187,10 +192,11 @@ export function journalPath(env = process.env, cwd = process.cwd()) {
 
 // ---------- security summary: every session in the journal, or the part of it --since and --session leave (report-core.mjs) ----------
 const USAGE = `usage: agentleisure-guard report [--list] [--session <id>] [--journal <file>] [--out <file.html>] [--json]
-       agentleisure-guard report --summary [--file <journal.jsonl>] [--since <30m|24h|7d|ISO time>] [--session <id>] [--markdown|--json|--sarif] [--fail-on <deny|ask>]
+       agentleisure-guard report --summary [--file <journal.jsonl>] [--since <30m|24h|7d|ISO time>] [--session <id>] [--markdown|--json|--sarif] [--fail-on <deny|ask>] [--all]
 
 Without options: the security summary of the whole journal, then the HTML report of the latest session.
 --file, --since, --markdown, --sarif and --fail-on imply --summary. The summary writes no file and sends nothing.
+--all lists every denied and asked call with its rule and reason, not only the latest ten.
 --sarif prints SARIF 2.1.0: denied calls as errors, calls put to a person as warnings.
 --fail-on deny ends with exit code 3 when a call in the window was denied; --fail-on ask also when one was put to a person.
 Exit codes: 0 done, 1 no journal or nothing to report, 2 wrong option, 3 --fail-on found such calls.
@@ -205,7 +211,7 @@ function runSummary(argv, { file, now, write: print, warn }) {
     if (VALUE_FLAGS.includes(flag)) {
       if (argv[index + 1] === undefined || argv[index + 1].startsWith("--")) return fail(`${flag} needs a value`);
       given[flag] = argv[++index];
-    } else if (["--summary", "--markdown", "--json", "--sarif"].includes(flag)) given[flag] = true;
+    } else if (["--summary", "--markdown", "--json", "--sarif", "--all"].includes(flag)) given[flag] = true;
     else return fail(["--list", "--out"].includes(flag) ? `${flag} belongs to the session report, not to the summary` : `unknown option ${flag}`);
   }
   if (["--markdown", "--json", "--sarif"].filter(flag => given[flag]).length > 1) return fail("choose one of --markdown, --json and --sarif");
@@ -220,7 +226,7 @@ function runSummary(argv, { file, now, write: print, warn }) {
   const session = given["--session"] === undefined ? null : pickSession(entries, given["--session"]);
   if (given["--session"] !== undefined && !session) { write(`No session ${given["--session"]} in ${path}. See --list.\n`); return 1; }
   entries = entries.filter(entry => entry && typeof entry === "object");
-  const summary = securitySummary(entries, { since, session });
+  const summary = securitySummary(entries, { since, session, ...(given["--all"] ? { recent: Infinity } : {}) });
   if (given["--sarif"]) {
     const sarif = securitySarif(entries, { since, session });
     const { results_total: total, results_included: included } = sarif.runs[0].properties;
@@ -237,7 +243,7 @@ const noJournal = file => `No journal at ${file ?? "(journal is off)"}. The hook
 export async function runReport(argv = [], { env = process.env, out: write = text => process.stdout.write(text), err: warn = text => process.stderr.write(text), now = Date.now() } = {}) {
   const opt = name => { const at = argv.indexOf(name); return at >= 0 ? argv[at + 1] : undefined; };
   if (argv.includes("--help")) { write(USAGE); return 0; }
-  if (["--summary", "--file", "--since", "--markdown", "--sarif", "--fail-on"].some(flag => argv.includes(flag))) return runSummary(argv, { file: journalPath(env), now, write, warn });
+  if (["--summary", "--file", "--since", "--markdown", "--sarif", "--fail-on", "--all"].some(flag => argv.includes(flag))) return runSummary(argv, { file: journalPath(env), now, write, warn });
   const file = opt("--journal") ?? journalPath(env);
   if (!file || !existsSync(file)) { write(noJournal(file)); return 1; }
   const entries = readJournal(file);

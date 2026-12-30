@@ -8,6 +8,8 @@ export { RULES as AUDIT_RULES, auditFiles, auditSarif, renderAuditMarkdown } fro
 export { createCheckpoint, listCheckpoints, undoToCheckpoint } from "./checkpoint.mjs";
 export { readSpend, recordSpend, resetSpend, spendCaps, spendVerdict, usageCost } from "./spend-killswitch.mjs";
 export { pullPolicy, pushSnapshot, runTeam, snapshotBody } from "./team-sync.mjs";
+export { listApprovals } from "./local-approvals.mjs";
+export { SEQUENCE_ACTIONS, SEQUENCE_PRESETS, readSequences } from "./gateway/sequence-rules.mjs";
 export { codingAgentWriteBoundary } from "./policy.mjs";
 export { runProof } from "./proof.mjs";
 export { LICENSE_TIERS, licenseStatus, runLicense, signLicense, verifyLicense, verifyLicenseOnline } from "./license.mjs";

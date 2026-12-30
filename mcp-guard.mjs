@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { classifyCall, entryHash, isOutbound, scanText, scanUntrusted, agentLeisureApprover, redactSecrets, redactorFor } from "./agent-guard.mjs";
 import { DEFAULT_SNAPSHOT_DIR, changesFiles, takeSnapshot } from "./snapshots.mjs";
+import { approvalMinutes, approvalsDir, approveCommand, namesApprovals, requestLocalApproval, usesLocalApproval, waitingText } from "./local-approvals.mjs";
 import { describeRules, evaluatePolicy } from "./policy.mjs";
 
 const RISKY = new Set(["medium", "high"]);
@@ -14,7 +15,31 @@ const RISKY = new Set(["medium", "high"]);
 export const POLICY_TOOL = { name: "agentleisure_policy", description: "Read the safety rules this session runs under (what needs a human, what is refused, which paths and hosts are restricted). Call it before risky work so you can plan around the rules instead of hitting them.", inputSchema: { type: "object", properties: {}, additionalProperties: false } };
 export const ASK_TOOL = { name: "agentleisure_ask_human", description: "Ask your human a short yes/no question when you are unsure what they want (for example before deleting, deploying or spending). The question arrives in their approval channel (Telegram, Slack or a link) and you get YES or NO back.", inputSchema: { type: "object", properties: { question: { type: "string", description: "A short yes/no question, at most 280 characters" } }, required: ["question"], additionalProperties: false } };
 
-export function createMcpGuard({ approve = null, askMode = "block", loopLimit = 10, loopWindowMs = 300_000, scan = true, rememberApprovalMs = 0,
+// Local approvals (--approvals local, or approval.mode: local in agentleisure.yaml when no key is set). The call waits a little: most clients
+// give up on a call after a minute. An answer that comes later counts when the agent makes the same call again.
+const WAIT_SECONDS = 50;
+export function localApprover({ dir, config = null, cwd = process.cwd(), env = process.env, log = message => process.stderr.write(`[agentleisure-guard] ${message}\n`) }) {
+  const wait = Number(config?.approval?.wait_seconds ?? WAIT_SECONDS);
+  return async ({ tool, args, reason = "", rule = null }) => {
+    const found = await requestLocalApproval({ dir, tool, args: args.length === 1 ? args[0] : args, cwd, reason, rule, source: "MCP gateway", minutes: approvalMinutes(config), waitMs: Math.min(Math.max(0, Number.isFinite(wait) ? wait : WAIT_SECONDS), 3600) * 1000,
+      onRequest: ({ id }) => log(`approval needed, in a terminal of your own: ${approveCommand(id, dir, env)}`) });
+    return found.decision === "approved" ? true : { approved: false, detail: waitingText(found, dir, env) };
+  };
+}
+function approverOf(options, env) {
+  if (options.approve) return { approve: options.approve };
+  if (options.approvals === "local" || (!env.AGENTLEISURE_KEY && usesLocalApproval(options.config))) {
+    const dir = options.approvalsDir ?? approvalsDir({ config: options.config, env });
+    process.stderr.write(`[agentleisure-guard] approvals: local, in ${dir}\n`);
+    return { approve: localApprover({ dir, config: options.config, env }), approvalsFolder: dir };
+  }
+  return { approve: env.AGENTLEISURE_KEY ? agentLeisureApprover({ apiKey: env.AGENTLEISURE_KEY,
+    baseUrl: env.AGENTLEISURE_BASE_URL || "https://agentleisure.com", notifyUrl: env.AGENTLEISURE_NOTIFY_URL || undefined,
+    timeoutSeconds: Number(options.approvalTimeoutSeconds ?? 300),
+    onRequest: link => process.stderr.write(`[agentleisure-guard] approval needed, open: ${link}\n`) }) : null };
+}
+
+export function createMcpGuard({ approve = null, approvalsFolder = null, askMode = "block", loopLimit = 10, loopWindowMs = 300_000, scan = true, rememberApprovalMs = 0,
   taint = true, taintWindowMs = 600_000, taintCalls = 25, snapshotDir = null, policy = null, observe = false, agentTools = true, cwd = process.cwd(),
   journal = null, log = message => process.stderr.write(`[agentleisure-guard] ${message}\n`), now = () => Date.now() } = {}) {
   const pending = new Map();
@@ -69,6 +94,12 @@ export function createMcpGuard({ approve = null, askMode = "block", loopLimit = 
       record(tool, args, "refused", "loop_detected");
       return { reply: blocked(message.id, `the same call was made more than ${loopLimit} times in a few minutes. Stop retrying and report the problem to the user.`) };
     }
+    // The answers to the requests are the owner's: a file server behind this gateway must not write them.
+    if (approvalsFolder && namesApprovals(scanText(args), { dir: approvalsFolder, cwd })) {
+      log(`blocked ${tool}: it names the approvals folder`);
+      record(tool, args, "refused", "approvals");
+      return { reply: blocked(message.id, "only the owner answers approval requests, in a terminal of their own. This call names the approvals folder or the command that answers, so it was refused.") };
+    }
     let decision = classifyCall({ tool, args });
     // The project policy can only add restrictions: it upgrades allow to ask or deny, and ask to deny.
     const fromPolicy = evaluatePolicy(policy, { tool, args, changesFiles: changesFiles(tool, args), outbound: isOutbound({ tool, args }), cwd });
@@ -99,10 +130,11 @@ ${scanText(args)}`;
     } else if (decision.decision === "ask") {
       if (approve) {
         log(`${tool} needs approval (${decision.rule}); waiting for a human`);
-        let ok = false;
-        try { ok = (await approve({ tool, args: [args] })) === true; } catch (error) { log(`approval failed: ${error instanceof Error ? error.message : error}`); }
+        let ok = false; let detail = null;
+        try { const answer = await approve({ tool, args: [args], reason: decision.reason, rule: decision.rule }); ok = answer === true; detail = typeof answer?.detail === "string" ? answer.detail : null; } catch (error) { log(`approval failed: ${error instanceof Error ? error.message : error}`); }
         if (!ok) {
           record(tool, args, "refused", "approval_denied");
+          if (detail) return { reply: blocked(message.id, `${decision.reason} (rule: ${decision.rule}). ${detail}`) };
           return { reply: blocked(message.id, `a human did not approve this ${decision.rule === "secret_access" ? "credential access" : decision.rule === "hardcoded_secret" ? "write of a secret into a file" : decision.rule === "secret_exfiltration" ? "call that carries a secret" : decision.rule === "tainted_after_injection" ? "outbound call after suspicious content" : "destructive action"}. Do not retry; ask the user how to proceed.`) };
         }
         record(tool, args, "approved", decision.rule);
@@ -113,7 +145,7 @@ ${scanText(args)}`;
       } else {
         log(`blocked ${tool}: ${decision.rule} needs approval, and no approver is configured`);
         record(tool, args, "refused", decision.rule);
-        return { reply: blocked(message.id, `${decision.reason} (rule: ${decision.rule}). No approver is configured, so the call was not run. Ask the user to run it themselves or to set AGENTLEISURE_KEY for one-click approval.`) };
+        return { reply: blocked(message.id, `${decision.reason} (rule: ${decision.rule}). No approver is configured, so the call was not run. Ask the user to run it themselves, to start the gateway with --approvals local, or to set AGENTLEISURE_KEY for one-click approval.`) };
       }
     } else record(tool, args, "forwarded", null);
     // Undo: copy the local files this call will change before it runs.
@@ -235,11 +267,7 @@ export function runMcpGuardRemote(url, options = {}) {
   const target = new URL(url);
   const local = ["localhost", "127.0.0.1", "[::1]"].includes(target.hostname);
   if (target.protocol !== "https:" && !(target.protocol === "http:" && local)) throw new Error("Remote MCP servers must use https (plain http only for localhost).");
-  const approve = options.approve ?? (env.AGENTLEISURE_KEY ? agentLeisureApprover({ apiKey: env.AGENTLEISURE_KEY,
-    baseUrl: env.AGENTLEISURE_BASE_URL || "https://agentleisure.com", notifyUrl: env.AGENTLEISURE_NOTIFY_URL || undefined,
-    timeoutSeconds: Number(options.approvalTimeoutSeconds ?? 300),
-    onRequest: link => process.stderr.write(`[agentleisure-guard] approval needed, open: ${link}\n`) }) : null);
-  const guard = createMcpGuard({ ...options, approve });
+  const guard = createMcpGuard({ ...options, ...approverOf(options, env) });
   const headers = { ...(options.headers ?? {}) };
   let session = null; let protocol = null; let initializeId = null; let inflight = 0; let closing = false;
   const out = message => process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -300,11 +328,7 @@ export function runMcpGuardRemote(url, options = {}) {
 
 export function runMcpGuard(command, commandArgs, options = {}) {
   const env = options.env ?? process.env;
-  const approve = options.approve ?? (env.AGENTLEISURE_KEY ? agentLeisureApprover({ apiKey: env.AGENTLEISURE_KEY,
-    baseUrl: env.AGENTLEISURE_BASE_URL || "https://agentleisure.com", notifyUrl: env.AGENTLEISURE_NOTIFY_URL || undefined,
-    timeoutSeconds: Number(options.approvalTimeoutSeconds ?? 300),
-    onRequest: url => process.stderr.write(`[agentleisure-guard] approval needed, open: ${url}\n`) }) : null);
-  const guard = createMcpGuard({ snapshotDir: options.snapshots === false ? null : options.snapshotDir ?? DEFAULT_SNAPSHOT_DIR, ...options, approve });
+  const guard = createMcpGuard({ snapshotDir: options.snapshots === false ? null : options.snapshotDir ?? DEFAULT_SNAPSHOT_DIR, ...options, ...approverOf(options, env) });
   // On Windows, bare names such as npx or uvx are .cmd shims that only cmd.exe can start. Each argument is quoted
   // for cmd.exe here, instead of letting Node join them unescaped (shell: true).
   const viaCmd = process.platform === "win32" && !/[\\/]/.test(command) && !/\.(exe|com)$/i.test(command);

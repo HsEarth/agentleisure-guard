@@ -126,7 +126,7 @@ export const AGENT_PRESETS = deepFreeze({
   openclaw: { mode: "enforce", secrets: { mode: "enforce", read_mode: "enforce" }, budget: { mode: "enforce", session_usd: 5, day_usd: 20, max_session_usd: 5, max_daily_usd: 20, loop: { repeats: 3, error_repeats: 3 }, max_context_replay_ratio: 50 } },
 });
 export const AGENT_PRESET_NAMES = Object.freeze(Object.keys(AGENT_PRESETS));
-const AGENT_TITLES = { "claude-code": "Claude Code", cursor: "Cursor", codex: "Codex", openclaw: "OpenClaw" };
+export const AGENT_TITLES = { "claude-code": "Claude Code", cursor: "Cursor", codex: "Codex", openclaw: "OpenClaw" };
 /** How the caps of an agent's preset take effect: the comment at the top of its file. The page writes the same one. */
 export const SPEND_NOTES = Object.freeze({
   "claude-code": "# Spend: the hook refuses every call once budget.max_session_usd or max_daily_usd is reached (an estimate from Claude Code's transcript).\n"
