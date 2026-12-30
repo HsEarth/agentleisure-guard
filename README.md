@@ -521,7 +521,7 @@ curl -s http://127.0.0.1:8787/agentleisure/decide -H "content-type: application/
 
 `decision` is `allow`, `deny` or `review`. The rules are those of `check`, the `egress`, `drift`, `sql_guard` and `secret_guard` sections that enforce, the [sequence rules](#sequence-rules-not-after-that) over calls with the same `session`, and [local approvals](#local-approvals-no-key-no-telegram). `history` says whether earlier calls were looked at. It only answers programs on this machine; requests of web pages (an `Origin` header or a foreign `Host`) are refused. The hook sees more than this endpoint: it also looks at the files on the disk.
 
-Python adapters for LangChain, OpenAI Agents SDK and AutoGen are in [`adapters/python`](adapters/python): one file, no dependencies. When the gateway cannot be asked, the tool does not run. Update the gateway first: 0.9.1 and older do not know this address and would pass the question on to the model provider.
+Python adapters for LangChain, OpenAI Agents SDK and AutoGen: `pip install agentleisure-guard`, then `from agentleisure_local import LocalGuard`. The same code is one file without dependencies in [`adapters/python`](adapters/python), if you would rather copy it. When the gateway cannot be asked, the tool does not run. Update the gateway first: 0.9.1 and older do not know this address and would pass the question on to the model provider.
 
 ### Context replay: what a long session sends again
 
@@ -965,6 +965,6 @@ await runSql({ query: "DROP TABLE users" }); // waits until a human approves, th
 ```
 
 Get a free key, try calls and see approval requests at https://agentleisure.com/console.
-Python client: https://agentleisure.com/agentleisure_guard.py; for the gateway on your own machine: [`adapters/python`](adapters/python). MCP tools: https://agentleisure.com/mcp.
+Python client: https://agentleisure.com/agentleisure_guard.py; for the gateway on your own machine: `pip install agentleisure-guard` or [`adapters/python`](adapters/python). MCP tools: https://agentleisure.com/mcp.
 
 MIT licensed.

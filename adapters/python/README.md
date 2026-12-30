@@ -8,7 +8,7 @@ npx agentleisure-guard gateway        # in the folder with agentleisure.yaml; li
 
 This needs 0.10.0 or later: older gateways do not know the address and would pass the question on to the model provider. Update the package before you use the client.
 
-Copy `agentleisure_local.py` next to your code and wrap your tools:
+`pip install agentleisure-guard`, or copy `agentleisure_local.py` next to your code; the import is the same. Then wrap your tools:
 
 ```python
 from agentleisure_local import LocalGuard, guard_langchain, guard_openai_agents, guard_autogen

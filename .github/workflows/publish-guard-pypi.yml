@@ -1,0 +1,87 @@
+name: Publish agentleisure-guard to PyPI
+
+# Publishes python to PyPI with trusted publishing (OIDC): no PyPI token is stored anywhere.
+# One-time setup on pypi.org, before the first release: Account -> Publishing -> Add a pending publisher -> GitHub,
+# project agentleisure-guard, repository HsEarth/agentleisure-guard, workflow publish-guard-pypi.yml, environment pypi.
+# PyPI accepts one release of a version once. Publish from one repository only, this one or the other copy.
+# Release: bump the version in python/pyproject.toml and __version__ in the module, push, then push a tag
+# py-v<version> (or run this workflow by hand from the Actions tab). A version already on PyPI is skipped.
+
+on:
+  push:
+    tags: ['py-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - python: '3.9'
+            extras: test
+          - python: '3.13'
+            extras: test,langchain,openai-agents,autogen
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install "./python[${{ matrix.extras }}]"
+      - name: Tests against the gateway in this repository
+        run: python -m pytest python
+        env:
+          AGENTLEISURE_GUARD_CLI: ${{ github.workspace }}/cli.mjs
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Tag matches package version
+        if: startsWith(github.ref, 'refs/tags/py-v')
+        run: test "py-v$(python -c "import tomllib; print(tomllib.load(open('python/pyproject.toml', 'rb'))['project']['version'])")" = "$GITHUB_REF_NAME"
+      - name: The module is the single file
+        run: diff <(tr -d '\r' < adapters/python/agentleisure_local.py) <(tr -d '\r' < python/src/agentleisure_local/__init__.py)
+      - run: python -m pip install build twine
+      - run: python -m build --outdir dist python
+      - run: python -m twine check --strict dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # The only job that may ask for an identity token; it runs no code of this repository.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/agentleisure-guard/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true

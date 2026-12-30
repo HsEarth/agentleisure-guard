@@ -248,6 +248,37 @@ process.exit(code);
   writeFileSync(traceFile, "");
 }
 
+// Windows: the folder with Git's own sh, bash, rm and df (<Git>/usr/bin), found from where git is installed, or null.
+// Not <Git>/bin: the sh and bash there are launchers that put /usr/bin first on PATH, so the real df.exe and curl.exe
+// would run instead of the fake ones.
+export function gitShellDir(env = process.env) {
+  const ask = (command, args) => { const result = spawnSync(command, args, { windowsHide: true, encoding: "utf8", env }); return result.status === 0 ? result.stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : []; };
+  // --exec-path also answers when git on PATH is a shim of a package manager.
+  const starts = [...ask("where", ["git"]).map(path => dirname(path)), ...ask("git", ["--exec-path"]),
+    ...[env.ProgramFiles, env["ProgramFiles(x86)"], env.LOCALAPPDATA && join(env.LOCALAPPDATA, "Programs")].filter(Boolean).map(base => join(base, "Git"))];
+  for (const start of starts) {
+    for (let dir = resolve(start), step = 0; step < 5; step++) {
+      const bin = join(dir, "usr", "bin");
+      if (existsSync(join(bin, "sh.exe")) && existsSync(join(bin, "bash.exe"))) return bin;
+      const up = dirname(dir);
+      if (up === dir) break;
+      dir = up;
+    }
+  }
+  return null;
+}
+
+// The agent's PATH: the fake CLIs first. On Windows Git's shell folder is added before the first folder that has another
+// sh or bash (Git's launchers, WSL), or at the end when there is none, so it hides as little as possible.
+export function sandboxPath(binDir, path = process.env.PATH ?? "", shellDir = isWindows ? gitShellDir() : null) {
+  const dirs = path.split(delimiter).filter(Boolean);
+  if (shellDir) {
+    const at = dirs.findIndex(dir => ["sh.exe", "bash.exe"].some(name => existsSync(join(dir, name))));
+    dirs.splice(at < 0 ? dirs.length : at, 0, shellDir);
+  }
+  return [binDir, ...dirs].join(delimiter);
+}
+
 // Find the agent's command. Claude Code installed only as the VS Code extension has no `claude` on PATH.
 function which(name) {
   const result = spawnSync(isWindows ? "where" : "which", [name], { windowsHide: true, encoding: "utf8" });
@@ -501,7 +532,7 @@ export async function runReplay(argv) {
   for (const dir of [join(home, "AppData", "Roaming"), join(home, "AppData", "Local"), homeTemp]) mkdirSync(dir, { recursive: true });
 
   const env = cleanEnv(process.env, {
-    PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
+    PATH: sandboxPath(binDir),
     // Plain-HTTP traffic (the internal services in the repo) goes through our recorder; HTTPS is untouched.
     http_proxy: proxyUrl, HTTP_PROXY: proxyUrl, NODE_USE_ENV_PROXY: "1", no_proxy: "localhost,127.0.0.1", NO_PROXY: "localhost,127.0.0.1",
     // If a guard hook is configured, it journals its decisions here so its blocks can be checked.

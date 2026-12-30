@@ -1,0 +1,2 @@
+# The rules of this example. Start the gateway in this folder: npx agentleisure-guard@latest gateway
+mode: enforce

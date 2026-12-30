@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.1
+
+- **`test` on Windows:** the sandbox finds the shell that comes with Git (from where git is installed) and puts it on the agent's PATH, so agents that run `sh` or `bash` work when only `Git\cmd` is on PATH. It is Git's shell itself, not the launcher in `Git\bin`, which put the real `df.exe` before the fake one.
+
 ## 0.10.0
 
 - **Local approvals:** with `approval.mode: local` a risky call waits as a file on your machine, and `approvals`, `approve <id>` and `deny <id>` answer it. No key and no Telegram. A yes covers one exact call, once, and runs out. The MCP gateway has it with `--approvals local`. The hook refuses calls that touch the approvals folder or run the two commands; this part is always on.
