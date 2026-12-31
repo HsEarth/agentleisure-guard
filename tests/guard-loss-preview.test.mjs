@@ -103,7 +103,7 @@ function hooked(box, { yaml = "", tool = "Bash", input, args = [], event = null 
   writeFileSync(join(box.root, "agentleisure.yaml"), `mode: warn\n${yaml}`);
   const env = { ...box.env, AGENTLEISURE_APPROVALS: join(box.box, "answers"), AGENTLEISURE_JOURNAL: join(box.box, "journal.jsonl") }; delete env.AGENTLEISURE_KEY; delete env.CLAUDECODE;
   const run = spawnSync(process.execPath, [CLI, "hook", ...args], { cwd: box.root, env, encoding: "utf8", timeout: 60_000, windowsHide: true,
-    input: JSON.stringify(event ?? { hook_event_name: "PreToolUse", session_id: `loss-${process.pid}-${++number}`, cwd: box.root, tool_name: tool, tool_input: input }) });
+    input: JSON.stringify(event ? Object.fromEntries(Object.entries(event).map(([k, v]) => [k, (k === "session_id" || k === "conversation_id") ? v + "-" + box.box.slice(-6) : v])) : { hook_event_name: "PreToolUse", session_id: `loss-${process.pid}-${++number}`, cwd: box.root, tool_name: tool, tool_input: input }) });
   const out = run.stdout ? JSON.parse(run.stdout) : null; return { status: run.status, err: run.stderr, out, decision: out?.hookSpecificOutput?.permissionDecision ?? "allow", reason: out?.hookSpecificOutput?.permissionDecisionReason ?? "" };
 }
 const journalOf = box => readFileSync(join(box.box, "journal.jsonl"), "utf8");

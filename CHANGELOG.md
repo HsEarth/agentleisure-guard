@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.12.0 (unreleased)
+## 0.12.0 (2026-12-31)
 
 - **Loss preview:** a question or a refusal of the guard now also says what the call would cost, when that can be looked up quickly: files and folders of a delete, commits and force of a push, uncommitted files of a `reset --hard`, the table and a missing `WHERE`, the package or deployment target, the number of recipients, and whether there is an undo copy or a checkpoint. In the hook (also for Cursor, Codex, Windsurf and OpenHands), local approvals, Telegram, the MCP gateway and the local decision API. No decision changes, and the command is never run for it.
 - The numbers are estimates with limits (5,000 entries, 50 ms, 1.5 s for git). Databases and servers are not asked. When nothing is known the message is the old one. `loss_preview: false` switches it off.

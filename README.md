@@ -599,7 +599,7 @@ A checkpoint saves every tracked file and every untracked file that git does not
 
 ## Loss preview
 
-In 0.12.0 (unreleased). When the guard asks you about a call, or refuses it, the message also says what the call would cost, when that can be looked up quickly. Three messages from the tests, in small test projects:
+In 0.12.0. When the guard asks you about a call, or refuses it, the message also says what the call would cost, when that can be looked up quickly. Three messages from the tests, in small test projects:
 
 ```text
 agentleisure-guard: destructive or irreversible. A human must confirm it.
