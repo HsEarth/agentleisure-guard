@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.1
+
+- init --agent claude --force (and the other agents) now writes agentleisure.yaml when there is none, with confirm_external_actions: true and subagents max_concurrent 4 and max_total 12. If the file is already there, only those keys are added when they are missing. A value already set is kept, including confirm_external_actions: false.
+
 ## 0.11.0
 
 **Changes you will notice after an update, without a new setting:** installing or changing agent skills, plugins and MCP servers is a question; copies that delete and scripts that delete are a question; changes in a database that looks like production are a question. `init` for Claude Code and Codex now also adds the check at the end of a turn. Existing setups keep their hooks until `init --agent claude --force` (or `codex`).

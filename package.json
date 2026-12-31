@@ -1,6 +1,6 @@
 {
   "name": "agentleisure-guard",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "Check, stop, roll back: a zero-dependency guard for Claude Code, Cursor, Codex and MCP agents. Blocks destructive commands and secret leaks, snapshots files before changes (undo --last), caps spend.",
   "type": "module",
   "main": "./index.mjs",
@@ -38,6 +38,7 @@
     "snapshots.mjs",
     "policy.mjs",
     "cli.mjs",
+    "ensure-agent-defaults.mjs",
     "replay.mjs",
     "replay-incidents.mjs",
     "replay-v2.mjs",

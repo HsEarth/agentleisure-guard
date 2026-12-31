@@ -381,7 +381,7 @@ The state before this restore is saved as ${result.previous}` : ""}
   const stop = own && existsSync(out) && !force; // no hook for a preset that is not written
   if (!bad && !stop && chosen.ids.length) process.exitCode = runInstall(chosen.ids, { force });
   if (bad) { process.stderr.write(`${bad}\nusage: agentleisure-guard init [--preset ${PRESET_NAMES.join("|")}] [--out <file>] [--agent claude|cursor|codex|windsurf|openhands|all] [--force]\n`); process.exitCode = 2; }
-  else if (chosen.ids.length && !yaml) { /* only the hook was asked for */ }
+  else if (chosen.ids.length && !yaml) { const { ensureAgentDefaults } = await import("./ensure-agent-defaults.mjs"); const did = ensureAgentDefaults(out); if (did === "created") process.stdout.write("Created " + out + " with confirm_external_actions and subagent limits.\n"); else if (did === "merged") process.stdout.write("Updated " + out + ": added confirm_external_actions and/or subagent limits that were not set. Other settings were kept.\n"); }
   else if (existsSync(out) && !force) { process.stderr.write(`${out} already exists. Use --force to overwrite it.\n`); process.exitCode = 1; }
   else {
     try { writeFileSync(out, renderPresetYaml(preset)); process.stdout.write(`Created ${out} (preset: ${preset}). The hook and the gateway read it from the project folder.\n`);
