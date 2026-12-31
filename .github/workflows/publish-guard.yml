@@ -6,7 +6,9 @@ name: Publish agentleisure-guard
 
 on:
   push:
-    tags: ['v*']
+    tags:
+      - 'v*'
+      - '!v1'
   workflow_dispatch:
 
 permissions:

@@ -311,7 +311,7 @@ jobs:
         with:
           fetch-depth: 0              # the diff needs the base commit
           persist-credentials: false
-      - uses: HsEarth/agentleisure-guard@main   # better: the full commit SHA of a release
+      - uses: HsEarth/agentleisure-guard@v1   # better: the full commit SHA of a release
         with:
           strict: true                # fail on a critical or high finding; default: false, only report
 ```

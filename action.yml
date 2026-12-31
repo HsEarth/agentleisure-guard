@@ -8,7 +8,7 @@
 #       with: { fetch-depth: 0 }
 #     - uses: HsEarth/agentleisure-guard@<commit>
 name: AgentLeisure Guard
-description: Checks the files your AI agent obeys and whether the pull request description fits the diff. One comment, updated on every push.
+description: Audit AI agent rule files and check that the PR description matches the diff.
 author: HsEarth
 branding:
   icon: shield
