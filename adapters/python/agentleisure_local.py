@@ -28,6 +28,8 @@ import functools
 import inspect
 import ipaddress
 import json
+import re
+import threading
 import os
 import time
 import urllib.error
@@ -36,8 +38,8 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Iterable, TypeVar
 
-__all__ = ["LocalGuard", "GuardDenied", "guard_langchain", "guard_openai_agents", "guard_autogen"]
-__version__ = "0.1.0"
+__all__ = ["LocalGuard", "GuardDenied", "guard_langchain", "guard_openai_agents", "guard_autogen", "install_command", "osv_findings"]
+__version__ = "0.2.0"
 
 DECIDE_PATH = "/agentleisure/decide"
 DECISIONS = ("allow", "deny", "review")
@@ -75,12 +77,20 @@ class LocalGuard:
     and agentleisure.yaml has approval.mode: local; 0 refuses at once and names the request."""
 
     def __init__(self, url: str = "http://127.0.0.1:8787", session: str | None = None, timeout: float = 5.0,
-                 wait_seconds: float = 0.0, poll_seconds: float = 1.0) -> None:
+                 wait_seconds: float = 0.0, poll_seconds: float = 1.0, vet_installs: bool = True, check_osv: bool = True,
+                 max_concurrent_subagents: int | None = 4, max_total_subagents: int | None = 12) -> None:
         self.url = _loopback(url)
         self.session = session or f"py-{uuid.uuid4().hex}"
         self.timeout = timeout
         self.wait_seconds = wait_seconds
         self.poll_seconds = max(0.05, poll_seconds)
+        self.vet_installs = vet_installs
+        self.check_osv = check_osv
+        self.max_concurrent_subagents = max_concurrent_subagents
+        self.max_total_subagents = max_total_subagents
+        self._sub_lock = threading.Lock()
+        self._sub_active = 0
+        self._sub_total = 0
         # No proxy and no redirect: the arguments of a tool must not leave this machine.
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
@@ -101,8 +111,58 @@ class LocalGuard:
             return self._closed("the answer of the gateway was not understood")
         return answer
 
+    def _local(self, tool: str, args: Any) -> dict[str, Any] | None:
+        """A decision this client makes itself, or None to ask the gateway."""
+        if self.vet_installs:
+            command = install_command(tool, args)
+            if command:
+                extra = ""
+                if self.check_osv:
+                    hits = osv_findings(_command_text(tool, args))
+                    if hits:
+                        extra = " osv.dev: " + "; ".join(hits) + "."
+                return {"decision": "review", "rule": "skill-install",
+                        "reason": "This installs or changes an agent skill, plugin or MCP server (" + command + "). A human must approve it before it runs." + extra}
+        if _SPAWN.match(str(tool).strip()):
+            with self._sub_lock:
+                if self.max_concurrent_subagents is not None and self._sub_active >= self.max_concurrent_subagents:
+                    return {"decision": "deny", "rule": "subagents",
+                            "reason": f"{self._sub_active} subagents are running, and the limit is {self.max_concurrent_subagents} at the same time."}
+                if self.max_total_subagents is not None and self._sub_total >= self.max_total_subagents:
+                    return {"decision": "deny", "rule": "subagents",
+                            "reason": f"{self._sub_total} subagents were started, and the limit is {self.max_total_subagents} in all."}
+                self._sub_active += 1
+                self._sub_total += 1
+        return None
+
+    def finish_subagent(self, tool: str) -> None:
+        """Marks a subagent start as finished, so its slot can be used again. The wrappers call this when the tool returns."""
+        self._sub_done(tool)
+
+    def _sub_done(self, tool: str) -> None:
+        if _SPAWN.match(str(tool).strip()):
+            with self._sub_lock:
+                self._sub_active = max(0, self._sub_active - 1)
+
     def require(self, tool: str, args: Any = None) -> dict[str, Any]:
         """Returns the answer when the call may run, else raises GuardDenied."""
+        local = self._local(tool, args)
+        if local is not None and local["decision"] != "review":
+            raise GuardDenied(local)
+        started = local is None and bool(_SPAWN.match(str(tool).strip()))
+        try:
+            answer = self._require_gateway(tool, args)
+        except BaseException:
+            if started:
+                self._sub_done(tool)
+            raise
+        if local is not None and answer.get("decision") == "allow":
+            if started:
+                self._sub_done(tool)
+            raise GuardDenied(local)
+        return answer
+
+    def _require_gateway(self, tool: str, args: Any = None) -> dict[str, Any]:
         deadline = time.monotonic() + self.wait_seconds
         while True:
             answer = self.decide(tool, args)
@@ -113,6 +173,23 @@ class LocalGuard:
 
     async def require_async(self, tool: str, args: Any = None) -> dict[str, Any]:
         """The same without blocking the event loop."""
+        local = await asyncio.to_thread(self._local, tool, args)
+        if local is not None and local["decision"] != "review":
+            raise GuardDenied(local)
+        started = local is None and bool(_SPAWN.match(str(tool).strip()))
+        try:
+            answer = await self._require_gateway_async(tool, args)
+        except BaseException:
+            if started:
+                self._sub_done(tool)
+            raise
+        if local is not None and answer.get("decision") == "allow":
+            if started:
+                self._sub_done(tool)
+            raise GuardDenied(local)
+        return answer
+
+    async def _require_gateway_async(self, tool: str, args: Any = None) -> dict[str, Any]:
         deadline = time.monotonic() + self.wait_seconds
         while True:
             answer = await asyncio.to_thread(self.decide, tool, args)
@@ -134,12 +211,18 @@ class LocalGuard:
                 @functools.wraps(function)
                 async def guarded(*args: Any, **kwargs: Any) -> Any:
                     await self.require_async(label, named(args, kwargs))
-                    return await function(*args, **kwargs)
+                    try:
+                        return await function(*args, **kwargs)
+                    finally:
+                        self.finish_subagent(label)
             else:
                 @functools.wraps(function)
                 def guarded(*args: Any, **kwargs: Any) -> Any:
                     self.require(label, named(args, kwargs))
-                    return function(*args, **kwargs)
+                    try:
+                        return function(*args, **kwargs)
+                    finally:
+                        self.finish_subagent(label)
             return guarded  # type: ignore[return-value]
         return wrap
 
@@ -201,7 +284,10 @@ def _langchain(tool: Any, guard: LocalGuard, raise_on_deny: bool) -> Any:
                 guard.require(tool.name, seen(args, kwargs))
             except GuardDenied as denied:
                 return refused(denied)
-            return function(*args, **kwargs)
+            try:
+                return function(*args, **kwargs)
+            finally:
+                guard.finish_subagent(tool.name)
         update["func"] = run
     if coroutine:
         @functools.wraps(coroutine)
@@ -210,7 +296,10 @@ def _langchain(tool: Any, guard: LocalGuard, raise_on_deny: bool) -> Any:
                 await guard.require_async(tool.name, seen(args, kwargs))
             except GuardDenied as denied:
                 return refused(denied)
-            return await coroutine(*args, **kwargs)
+            try:
+                return await coroutine(*args, **kwargs)
+            finally:
+                guard.finish_subagent(tool.name)
         update["coroutine"] = arun
     return tool.model_copy(update=update)
 
@@ -237,7 +326,10 @@ def _openai_agents(tool: Any, guard: LocalGuard, raise_on_deny: bool) -> Any:
             if raise_on_deny:
                 raise
             return _refusal(denied)
-        return await invoke(context, arguments)
+        try:
+            return await invoke(context, arguments)
+        finally:
+            guard.finish_subagent(tool.name)
 
     return dataclasses.replace(tool, on_invoke_tool=on_invoke_tool)
 
@@ -258,8 +350,59 @@ def _autogen(tool: Any, guard: LocalGuard) -> Any:
             await guard.require_async(tool.name, dict(args))
         except GuardDenied as denied:
             raise GuardDenied({**denied.decision, "reason": _refusal(denied)}) from None
-        return await original(args, cancellation_token, *rest, **kwargs)
+        try:
+            return await original(args, cancellation_token, *rest, **kwargs)
+        finally:
+            guard.finish_subagent(tool.name)
 
     guarded = copy.copy(tool)
     guarded.run_json = run_json
     return guarded
+
+# 0.2.0: skill, plugin and MCP installs, and the names Python agents use to start a subagent.
+_INSTALL = re.compile(
+    r"(?:^|[\s;&|])(?:npx\s+(?:-y\s+)?skills\s+add|claude\s+mcp\s+add|claude\s+plugin\s+install|codex\s+mcp\s+add)\b",
+    re.I,
+)
+_SPAWN = re.compile(r"^(?:agent|task|spawn_agent|subagent|delegate)$", re.I)
+_PKG = re.compile(r"(?:npm:)?(@?[\w.-]+(?:/[\w.-]+)?)@(\d+\.\d+\.\d+[\w.-]*)")
+OSV_URL = "https://api.osv.dev/v1/query"
+
+
+def _command_text(tool: str, args: Any) -> str:
+    if isinstance(args, str):
+        return args
+    if isinstance(args, dict):
+        for key in ("command", "cmd", "input"):
+            if isinstance(args.get(key), str):
+                return args[key]
+        return " ".join(str(value) for value in args.values() if isinstance(value, (str, int)))
+    return str(args or "")
+
+
+def install_command(tool: str, args: Any = None) -> str | None:
+    """The install command in this call, or None. Skill, plugin and MCP installs only."""
+    text = _command_text(tool, args)
+    found = _INSTALL.search(text)
+    return found.group(0).strip() if found else None
+
+
+def osv_findings(command: str, timeout: float = 4.0) -> list[str]:
+    """Known vulnerabilities from osv.dev for packages named with an exact version. A failed query adds nothing."""
+    found: list[str] = []
+    for name, version in _PKG.findall(command):
+        if name.lower() in ("npx", "skills"):
+            continue
+        body = json.dumps({"package": {"name": name, "ecosystem": "npm"}, "version": version}).encode("utf-8")
+        request = urllib.request.Request(OSV_URL, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                answer = json.loads(response.read().decode("utf-8"))
+        except Exception:
+            continue
+        vulns = answer.get("vulns") if isinstance(answer, dict) else None
+        if isinstance(vulns, list) and vulns:
+            ids = ", ".join(str(item.get("id")) for item in vulns[:3] if isinstance(item, dict))
+            found.append(f"{name}@{version}: {ids}")
+    return found
+

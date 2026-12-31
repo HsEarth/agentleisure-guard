@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentleisure-guard"
-version = "0.1.0"
+version = "0.2.0"
 description = "Ask a local guard before a Python agent runs a tool: allow, deny or review. Adapters for LangChain, OpenAI Agents SDK and AutoGen."
 readme = "README.md"
 requires-python = ">=3.9"

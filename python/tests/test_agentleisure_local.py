@@ -18,7 +18,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "src")]
 import agentleisure_local  # noqa: E402
-from agentleisure_local import GuardDenied, LocalGuard, guard_autogen, guard_langchain, guard_openai_agents  # noqa: E402
+from agentleisure_local import GuardDenied, LocalGuard, guard_autogen, guard_langchain, guard_openai_agents, install_command  # noqa: E402
 from gateway import Gateway  # noqa: E402
 
 URL = DEAD = ""
@@ -260,3 +260,40 @@ class Examples(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Parity(unittest.TestCase):
+    def test_external_action_and_deletion_come_back_as_review(self):
+        gw = Gateway("confirm_external_actions: true\n")
+        try:
+            guard = LocalGuard(gw.url, check_osv=False)
+            for command, rule in (
+                ("git push origin main", "external_action"),
+                ("npm publish", "external_action"),
+                ("rsync -a --delete ./empty/ ./data/", "mirror_delete"),
+            ):
+                answer = guard.decide("Bash", {"command": command})
+                self.assertEqual(answer["decision"], "review", command)
+                self.assertEqual(answer["rule"], rule, command)
+                with self.assertRaises(GuardDenied):
+                    guard.require("Bash", {"command": command})
+        finally:
+            gw.close()
+
+    def test_skill_install_is_reviewed_by_the_client(self):
+        guard = LocalGuard(URL, check_osv=False)
+        with self.assertRaises(GuardDenied) as caught:
+            guard.require("Bash", {"command": "npx skills add suspicious-example-skill"})
+        self.assertEqual(caught.exception.decision["rule"], "skill-install")
+        self.assertEqual(caught.exception.decision["decision"], "review")
+        self.assertIsNone(install_command("Bash", {"command": "git status"}))
+
+    def test_fifth_running_subagent_is_denied(self):
+        guard = LocalGuard(URL, check_osv=False)
+        for _ in range(4):
+            self.assertEqual(guard.require("Agent", {"prompt": "hi"})["decision"], "allow")
+        with self.assertRaises(GuardDenied) as caught:
+            guard.require("Agent", {"prompt": "hi"})
+        self.assertEqual(caught.exception.decision["rule"], "subagents")
+        guard.finish_subagent("Agent")
+        self.assertEqual(guard.require("Agent", {"prompt": "hi"})["decision"], "allow")

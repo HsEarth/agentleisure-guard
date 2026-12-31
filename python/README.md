@@ -67,3 +67,14 @@ Each one runs without a model and without an API key, and shows allow, deny, rev
 `python -m unittest discover tests` starts a gateway of its own and needs Node.js. The tests of a framework are skipped when it is not installed. Checked with langchain-core 1.9.8, openai-agents 0.30.0 and autogen-core 0.7.5.
 
 MIT licensed. [Documentation](https://agentleisure.com/docs#python)
+
+## 0.2.0
+
+The client asks the local gateway, so the gateway rules apply to wrapped tools. With agentleisure-guard 0.11.0 or newer, and confirm_external_actions in agentleisure.yaml, a push, a publish and similar external actions come back as review. Copies that delete, such as rsync --delete, also come back as review.
+
+Two checks are in this package, because the gateway decision API does not make them:
+
+- Install vetting. npx skills add, claude mcp add, claude plugin install and codex mcp add are review (rule skill-install). If the command names a package with an exact version, the client asks osv.dev and adds known vulnerability ids to the reason. A failed osv.dev query does not allow the install. Turn this off with vet_installs=False, or skip osv.dev with check_osv=False.
+- Subagent limits. A tool named Agent, Task, spawn_agent, subagent or delegate is counted while it runs. The default limits are 4 at the same time and 12 in all. The next start is denied. Set max_concurrent_subagents=None or max_total_subagents=None to turn a limit off. A background start that returns before the subagent finishes is counted only until that tool returns.
+
+Proof-of-done is the Claude Code and Codex end-of-turn hook. It is not part of this Python client: a library that wraps a tool call does not see the agent's final claim or rerun the project's tests.
