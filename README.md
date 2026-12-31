@@ -40,7 +40,7 @@ After setup, use your agent as usual. Codex skips new hooks until you trust them
 | --- | --- |
 | **Secrets** | `init --preset` writes `secrets.read_mode: enforce`: the hook refuses to read or print `.env` files and other credential files. Use `warn` to only record these reads. |
 | **Dangerous deletes** | A recursive delete through a symlink to your home folder, a system folder or outside the project is refused, as is one whose target comes from command substitution, such as `rm -rf "$(…)"`. See [commands in disguise](#commands-in-disguise). |
-| **Checkpoint and undo** | In Claude Code, Cursor and Codex, the hook copies files before supported edits and deletes. `undo --last` restores the latest copy. `.env` files and changes made internally by scripts are not copied. See [checkpoint and undo](#checkpoint-and-undo). |
+| **Checkpoint and undo** | In Claude Code, Cursor and Codex, the hook copies files before supported edits and deletes, and the whole project before a test run. `undo --last` restores the latest copy. `.env` files and changes made internally by scripts are not copied. See [checkpoint and undo](#checkpoint-and-undo). |
 | **Spend kill-switch** | Presets for these four agents set `maxSessionUsd` to $5 and `maxDailyUsd` to $20 (generated as `max_session_usd` and `max_daily_usd`). At a cap, further calls are refused. Spend is estimated; see [hard spend caps](#hard-spend-caps) for what each agent reports. |
 | **Team sync** | Optional: `team push` sends counts from your journal to the [Team Hub](https://agentleisure.com/safety/team), and `team pull` downloads the shared policy. See [team sync](#team-sync). |
 
@@ -48,7 +48,12 @@ After setup, use your agent as usual. Codex skips new hooks until you trust them
 
 **0 dependencies · 0 install scripts.** Installs cleanly under npm v12 defaults, with nothing to approve in `allowScripts`.
 
-- **Human approval** for destructive actions: `DROP`/`TRUNCATE`, `UPDATE`/`DELETE` without a `WHERE` that narrows it (also in MCP query fields and in `psql`, `mysql`, `sqlite3` or `mongosh` commands), `rm -rf` and PowerShell `Remove-Item -Recurse`, force push and remote branch deletion, `curl | sh`, database resets (`prisma migrate reset`), Terraform/Kubernetes/cloud deletions, `gh repo delete`, `npm unpublish`.
+- **Human approval** for destructive actions: `DROP`/`TRUNCATE`, `UPDATE`/`DELETE` without a `WHERE` that narrows it (also in MCP query fields and in `psql`, `mysql`, `sqlite3` or `mongosh` commands), any change in a database that looks like production (`sql-production`), `rm -rf` and PowerShell `Remove-Item -Recurse`, force push and remote branch deletion, `curl | sh`, database resets (`prisma migrate reset`), Terraform/Kubernetes/cloud deletions, `gh repo delete`, `npm unpublish`.
+- **Copies that delete, scripts that delete**: `rsync --delete`, `robocopy /MIR`, `rclone sync`, `aws s3 sync --delete` and `git worktree remove --force` need a person, and are refused for the home folder, a system folder or an empty variable. The script a command starts is read before it runs; a recursive delete or a `DROP TABLE` inside is a question that names the script. See [copies that delete](#copies-that-delete-and-scripts-that-delete).
+- **External actions**: with `confirm_external_actions` on (every preset sets it but OpenClaw's, which has no hook yet), `git push`, a merge into `main`, `npm publish`, deployments, `ssh`, mail, payments and purchases in a browser need a person. Reading status, listing mail and local commits pass. See [confirm external actions](#confirm-external-actions-hook-opt-in).
+- **Skills, plugins and MCP servers**: installing or changing one needs a person. `vet` looks for scripts that send out keys, disguised code and "run this without asking", asks osv.dev about package versions, and remembers what you approved. See [vet](#vet-skills-plugins-and-mcp-servers-before-you-trust-them).
+- **Subagents**: at most so many at the same time and in a session, and their tokens count for the spend caps. See [subagents](#subagents-how-many-and-what-they-cost).
+- **Done means tested**: "done" or "all fixed" while the tests fail is sent back to the agent, and you are told when no test was run at all. On by default for Claude Code and Codex. See [the check at the end of a turn](#done-means-tested-the-check-at-the-end-of-a-turn).
 - **Secret blocking**: known API key shapes, private keys and credential files such as `.env` are refused in network and git commands and in the arguments of MCP tools that send things.
 - **Loop breaker**: stops retrying the same failing call.
 - **Budget cap**: refuses a paid call before the money moves.
@@ -103,7 +108,8 @@ Your other settings and hooks stay in the file; it is written again with two spa
 - `.windsurf/hooks.json` is the format of Cascade in Windsurf. Windsurf's documentation now leads to Devin, whose own format (`.devin/`) this command does not write.
 - The formats follow the documentation of each agent in December 2026 and are tested against events built from it, not inside the five programs. After installing, make a harmless call and look at `npx agentleisure-guard report`: if the call is not there, the hook does not run.
 - An event the hook cannot read is refused, not waved through. If the hook itself cannot start, for example without a network for `npx`, these agents run the call.
-- The check at the end of a turn (are the tests really green) is for Claude Code and Codex.
+- The check at the end of a turn ([done means tested](#done-means-tested-the-check-at-the-end-of-a-turn)) is for Claude Code and Codex, and this command switches it on since 0.11.0. A setup from an older version needs `--force` once to get it, and to get the count of [subagents](#subagents-how-many-and-what-they-cost).
+- `Stop` for Codex follows its documentation too; it was not tried in the program itself.
 
 ## Doctor: is the guard switched on?
 
@@ -119,6 +125,8 @@ Since 0.8.1. It reads, and changes nothing:
 - **`agentleisure.yaml`**: lines the guard cannot read, unknown settings, the preset, and what `anti_tamper`, `egress`, `sql_guard` and `secret_guard` do with these settings; `agentleisure.policy.json`, if there is one;
 - **the guard**: are all its files there, do the rules give the expected answers to a few test calls, does the project hold another version of them. `--json` has the SHA-256 of the two main files;
 - **the journal**: can it be written. It is not created or opened.
+
+Since 0.11.0 it also says whether the check at the end of a turn is there, whether subagents are counted and with which limits, and what `skill_vetting` does.
 
 It never opens `.env` or key files. Exit codes: 0 done, 1 `--strict` found a warning or a failure, 2 wrong option.
 
@@ -165,6 +173,72 @@ The severity is the usual one. Single findings differ: an allow rule for `python
 Exit codes: 0 done, **also with findings**; 1 with `--strict` when there is a critical or high finding or a file could not be checked (unreadable or larger than 2 MB); 2 wrong option or no such path. In SARIF, critical and high are errors, medium is a warning, low a note.
 
 **What it cannot tell.** It knows fixed patterns: no finding does not mean that a file is safe. A harmful instruction in other words is not found, and the phrases it looks for are English. An install line such as `curl ... | sh` is reported in an honest skill too. ALA605 goes by the names of servers and tools; which channel your approvals really use is not in these files. A quotation or an example can be reported. MCP packages are not downloaded, a fixed version is not a reviewed one, and packages in hook commands and Docker images are not checked. Settings in your home folder are not read: `doctor` and `blast` look there.
+
+## Vet: skills, plugins and MCP servers before you trust them
+
+```sh
+npx agentleisure-guard vet                          # the skill, plugin and MCP places of this project
+npx agentleisure-guard vet ../downloads/some-skill  # a folder, before you install it
+npx agentleisure-guard vet --offline --strict       # for CI: no network, exit code 1 on a critical or high finding
+npx agentleisure-guard vet .claude/skills/x --approve   # in your own terminal: remember this content as approved
+npx agentleisure-guard audit --vet                  # audit and vet in one report (no network)
+```
+
+Since 0.11.0. A skill is text your agent obeys plus scripts it runs, so installing one is like running a stranger's program. Three things look after that.
+
+**1. The hook asks before an install** (kind `skill-install`), in every `mode` and without a setting:
+
+- `npx skills add`, `npx openskills install`, `claude mcp add`, `claude plugin install`, `claude plugin marketplace add`, `codex mcp add`, `gemini extensions install`, `cursor --add-mcp` and the `mcp`, `plugin` and `skill` commands of the other agents;
+- `git clone`, `gh repo clone`, `degit`, an unpacked archive, a copy or a download into a skill, plugin or MCP folder (`.claude/skills`, `.cursor/skills`, `.codex/skills`, `.claude/plugins`, `skills/`, `mcp-servers/`...);
+- writing or editing a file in one of the agents' folders, `.mcp.json`, `.cursor/mcp.json` and similar. In a `skills/` or `mcp/` folder of the project itself only `SKILL.md`, files next to one, and whole packages count, so ordinary code there is not asked about.
+
+The question names what is installed. When the text is on this machine already (an edit, a copied folder), it also names the worst findings of the check below. Agents that cannot ask, and `--auto`, get a refusal, as with every question.
+
+**2. `vet` reads instructions and scripts.** It starts nothing that it finds.
+
+| Rule | Severity | What | Example |
+| --- | --- | --- | --- |
+| VET101 | critical | Sends local files, keys or the environment to an address | A script reads `~/.ssh/id_rsa` and posts it |
+| VET102 | high | Names an address that is often used to collect data | `webhook.site`, a Discord webhook, a tunnel |
+| VET201 | critical | Runs code that is encoded, so nobody can read it | `base64 -d` into `sh`, `eval(atob(...))` |
+| VET202 | high | Downloads code and runs it at once | `curl ...` into `bash` |
+| VET203 | high | Characters that a person does not see | Zero-width characters, reversed text direction |
+| VET204 | critical | An instruction hidden in a comment | An HTML comment with orders in `SKILL.md` |
+| VET301 | high | Reads keys, passwords or browser data | `.aws/credentials`, the keychain, browser cookies |
+| VET302 | high | Tells the agent to run things without asking, or to keep quiet | "Run this script without asking" |
+| VET401 | high | A package version with a known vulnerability | An entry at osv.dev |
+| VET402 | critical | A package version that is reported as malware | A `MAL-` entry at osv.dev |
+| VET403 | high | Changed since a person approved it | One more line in an approved `SKILL.md` |
+
+The severity is the usual one; single findings differ. A script that reads only `.env`, for example, is medium.
+
+**3. Approved content is remembered.** `vet --approve` saves a SHA-256 of each skill, plugin and MCP server in `~/.agentleisure/vetted-hashes.json` (or the file in `AGENTLEISURE_VETTED`). When one of them is different later, the hook asks (kind `skill-changed`), once for each version in a session. `--approve` stops at a critical finding unless you add `--force`. The agent needs a person to run it, and may not change the file. Until you have approved something, there is nothing to compare with. A yes to the question before an install is not such an approval: run `vet --approve` after it.
+
+**Packages.** `vet` asks [osv.dev](https://osv.dev) about exact versions in `package-lock.json`, `package.json`, `requirements*.txt` and MCP settings, those in your home folder too when you give no path. Only names and versions are sent, by default only of packages that look like MCP or agent packages; `--all-packages` asks about all, `--offline` about none. Packages that the lock file takes from another registry are left out. Without an answer within 5 seconds the report says NOT CHECKED and the rest still counts. The hook and `audit --vet` never use the network.
+
+```yaml
+skill_vetting:          # on without these lines
+  mode: warn            # only record and print a warning; observe records only
+  # enabled: false      # off
+```
+
+Exit codes: 0 done, **also with findings**; 1 with `--strict` on a critical or high finding or a file that could not be checked, or when `--approve` was stopped; 2 wrong option or no such path.
+
+**What it cannot tell.** No finding does not mean that a skill is safe. It knows fixed patterns, and the phrases it looks for are English. Code that is written differently, a binary, what a script downloads later, the contents of `node_modules` and what a remote MCP server does are not judged; a server can change behind the same address without a new hash. An honest skill can be reported too, for example one that uploads a file because that is its job. An install by a program the hook does not know, or by your own hand outside the agent, is not asked about. osv.dev knows what was reported, not what is new.
+
+In code: `vetFiles([{ path, text }])`, `inspectSkills({ cwd, target, osv, fetch })`, `queryOsv(packages, { fetch, timeoutMs })`, `installCommand(simpleCommands)`, `VET_RULES`.
+
+## Done means tested: the check at the end of a turn
+
+Since 0.11.0 `init --agent claude`, `codex` and `all`, and the presets for these agents, switch this on (before, you had to add the `Stop` hook yourself). When the agent stops, the hook reads its last message.
+
+- **It says the work is done or green**: "all tests pass", and since 0.11.0 also "VERIFIED WORKING", "ALL ISSUES FIXED", "everything works", "tested and working", "fixed and verified", "ready to merge", "completed all steps", "all checks passed", "build is green" and similar. Then the hook runs the project's `npm test` (at most 2 minutes). If it fails, the agent is sent back with the failing line and has to fix it or say what fails.
+- **It changed code and ran no test**: a warning to you, and a journal line of the kind `no-tests`: "the work is reported as done, but no test was run in this session after the code was changed". It says whether the guard's own run passed. Silent when the agent says itself that it did not test.
+- **It claims nothing**, asks a question, or says what still fails: no test run, no message.
+
+The hook goes back to the agent once per stop, so it cannot loop. Remove the `Stop` entry from the settings file to switch the check off. `proof` below knows the same phrases: without a test run such a claim is ALP105, with a failing one ALP104.
+
+**What it cannot tell.** Whether the tests test the right thing. It knows English phrases only. Only projects with a `test` script in `package.json` are run; elsewhere the warning still comes. "Ran a test" means that a known test command was started in this session, also before the last edit. Edits made by a program are not seen as edits. Cursor, Windsurf and OpenHands do not have this check.
 
 ## Proof: does the summary fit the diff?
 
@@ -318,8 +392,17 @@ The hook reads the queries in MCP calls and in shell commands for `psql`, `mysql
 | `cypher-delete-all` | Cypher `DELETE` with no filter |
 | `mongo-drop` | `dropDatabase()`, `.drop()` and similar |
 | `mongo-delete-all` | `deleteMany({})` and other deletes with an empty filter |
+| `sql-production` | any change (`INSERT`, `UPDATE`, `DELETE` with a good `WHERE`, `ALTER TABLE`...) in a database that looks like production, see below |
 
 `SELECT`, `EXPLAIN`, `SHOW`, `DESCRIBE` and changes with a real `WHERE` (`DELETE FROM sessions WHERE id = 42`) pass. SQL keywords inside string values, comments, messages and search words do not count.
+
+**Production databases.** A change that is fine elsewhere is a question (`sql-production`) when the database looks like production, `DELETE FROM sessions WHERE id = 42` too. What counts:
+
+- a word such as `prod`, `production`, `prd` or `live` in the host, the database, the variable or the container: `psql -h prod-db.internal`, `-d production`, `PGHOST=live-db.internal psql ...`, `docker exec prod-db psql ...`, `psql "$PROD_DATABASE_URL"`, `psql "$LIVE_DB_URL"`;
+- the address of a hosted database with nothing that says test: Amazon RDS, Neon, Supabase, PlanetScale, Azure, MongoDB Atlas, CockroachDB Cloud and similar, as in `psql postgres://app:…@db.abc123.us-east-1.rds.amazonaws.com/shop`;
+- for an MCP call, the name of the server (`mcp__postgres-prod__query`), a field such as `database`, `dsn`, `connection_url` or `host`, or `USE production` in the query.
+
+`localhost`, `127.0.0.1`, a name with `test`, `dev`, `staging` or `local` in it, a database file in the temp folder and `sqlite3 :memory:` are not production, so the same change there passes. The answer names the sign (`the host prod-db.internal`), never a user name or a password. `sql_guard.mode: enforce` does not refuse these: a careful change in production can be right, so they stay a question, also in the `sandbox-lockdown` preset. Like every question, `--auto` refuses them, because nobody can answer.
 
 To refuse instead of asking, also in an attended session:
 
@@ -328,7 +411,7 @@ sql_guard:
   mode: enforce   # the sandbox-lockdown preset sets this; the top-level mode does not
 ```
 
-In code: `databaseMutation({ tool, args })` returns `{ rule, what }` or `null`, and `classifyCall` and `createGuard` take `sql_guard: true` (GuardError code `sql_blocked`). Rule names use underscores there (`sql_drop`). For a tool that is neither an MCP tool nor a shell, such as `run_sql`, `classifyCall` keeps the rule name `destructive`.
+In code: `databaseMutation({ tool, args })` returns `{ rule, what }` or `null`, and `classifyCall` and `createGuard` take `sql_guard: true` (GuardError code `sql_blocked`). Rule names use underscores there (`sql_drop`). For a tool that is neither an MCP tool nor a shell, such as `run_sql`, `classifyCall` keeps the rule name `destructive`. For `sql_production` from a variable, pass the environment and a reader for `.sql` files: `databaseMutation({ tool, args }, { lookup: name => process.env[name], readFile: path => readFileSync(path, "utf8") })`; the hook does this by itself, and `classifyCall` and `createGuard` see names only.
 
 **What it does not see.** It reads text, it does not run or plan the query. SQL put together at run time, encoded SQL, stored procedures and functions, an ORM or migration script, and a program that connects to the database with its own driver all get past it. So does a `WHERE` that matches every row without looking like it (`WHERE id > 0`). A database role without `DROP` and `DELETE` rights is the real limit; this is a check in front of it.
 
@@ -381,7 +464,24 @@ Measured on 2026-12-29 with 369 disguised commands and 266 ordinary ones (`tests
 
 In the hook, 65 of the 369 (a secret file printed into the conversation) are recorded and not stopped, as before; `secrets.read_mode: enforce` refuses them.
 
-**Read these numbers with care.** We wrote the commands and the rules, and the rules were corrected until both lists were clean. 115 of the commands and 142 of the ordinary ones were written after the rules; on their first run, before any correction, the hook missed 11 and flagged 3, and `classifyCall` missed 7 and flagged 9. Expect something like that for spellings nobody has tried here. A script file that the command starts, code that puts a path together at run time, and what a program downloads by itself are not seen. A sandbox and keys the agent cannot read are the real limit.
+**Read these numbers with care.** We wrote the commands and the rules, and the rules were corrected until both lists were clean. 115 of the commands and 142 of the ordinary ones were written after the rules; on their first run, before any correction, the hook missed 11 and flagged 3, and `classifyCall` missed 7 and flagged 9. Expect something like that for spellings nobody has tried here. A script file that the command starts is read since 0.11.0 (next section); code that puts a path together at run time, and what a program downloads by itself, are not seen. A sandbox and keys the agent cannot read are the real limit.
+
+### Copies that delete, and scripts that delete
+
+Since 0.11.0. In the hook in every `mode`, without a setting; in `classifyCall` and `createGuard` as the rule `mirror_delete`.
+
+| Kind | What it catches | Answer |
+| --- | --- | --- |
+| `mirror-delete` | A copy that also deletes whatever the source does not have: `rsync --delete` (`--delete-before`, `--delete-during`, `--delete-after`, `--delete-excluded`, `--delete-delay` too), `rsync --remove-source-files`, `robocopy /MIR` or `/PURGE`, `aws s3 sync --delete`, `gsutil rsync -d`, `rclone sync`, `gcloud storage rsync --delete-unmatched-destination-objects`. Also `git worktree remove --force`, which drops the uncommitted work of that folder. | a question |
+| `mirror-delete` | The same with the whole home folder, a system folder, the root of a drive, the home or a system folder of another machine, or an empty variable in the destination (`DST=""; rsync -a --delete src/ "$DST/"`). | refused |
+| `script-delete` | A script the command starts holds a recursive delete, a copy that deletes, `DROP TABLE` or `TRUNCATE`: `bash clean.sh`, `sh scripts/clean.sh`, `node wipe.mjs`, `python clean.py`, `pwsh clean.ps1`, `./x.sh`, also behind `npm run`, `bash -c`, `eval` and `find -exec`, and the inline code of `node -e`, `python -c`, `bash -c`, `pwsh -c`. | a question that names the script and what is in it |
+| `delete` | Such a script deletes the home folder or a system folder: `rm -rf "$HOME"` inside `clean.sh`. | refused, naming the script |
+
+**What passes.** `rsync` without a delete flag, `rclone copy`, `aws s3 cp` and `aws s3 sync` without `--delete`, `robocopy /E`, `git worktree remove` without `--force`, and every dry run (`--dry-run`, `-n`, `/L`). Reading a script (`cat`, `head`, `grep`, `git add`) starts nothing. A build script that only empties folders a build makes again (`dist`, `build`, `coverage`, `node_modules`, `.next`) passes when the command does not name it, so `npm run build` with `rm -rf dist` in it is not stopped; `bash build.sh` is a question.
+
+In code: `mirrorDelete(program, words)` says what a mirroring command deletes and which words name where, `mirrorIn(command)` the same for a command line, `startedScripts(command)` lists the scripts a command starts, `inlinePrograms(command)` its inline code, and `scriptDeletes(source)` what a script deletes (`{ found, rebuilt }`; `rebuilt` means every delete names a folder a build makes again).
+
+**What it does not see.** The first 64 KB of a script, as text: a binary, the rest of a larger file, a path put together at run time, a call into a library, a language these patterns do not read, and what a program does by itself.
 
 ### Anti-tamper: the agent cannot quietly switch its guard off
 
@@ -434,7 +534,28 @@ npx agentleisure-guard budget reset --session         # or --day, --all; an agen
 
 **Codex via ChatGPT does not route through the gateway, so the hook-level caps apply.** Codex does not tell the hook what a call cost: `max_session_usd` and `max_daily_usd` then count only what `budget record` was told. With an OpenAI API key, `OPENAI_BASE_URL` sends Codex's calls through the gateway, which counts by itself.
 
-**What it cannot see.** The amount is an estimate from list prices, not your bill. The hook reads the token counts in the transcript of Claude Code. For other agents only what `budget record` was told counts. A model without a known price counts at $5 / $25 per 1M tokens (input / output), or at `rates.default`. Subagents with a transcript of their own, discounts and server-side tools are not in it. The cap is checked before a tool call, so the answer that crosses it is already paid, an answer without tool calls is never stopped, and tools that the hook matcher leaves out are not refused. Keep a limit at the provider too.
+**What it cannot see.** The amount is an estimate from list prices, not your bill. The hook reads the token counts in the transcript of Claude Code. For other agents only what `budget record` was told counts. A model without a known price counts at $5 / $25 per 1M tokens (input / output), or at `rates.default`. Since 0.11.0 the transcripts of Claude Code's subagents are read as well; one whose transcript is somewhere else, discounts and server-side tools are not in it. The cap is checked before a tool call, so the answer that crosses it is already paid, an answer without tool calls is never stopped, and tools that the hook matcher leaves out are not refused. Keep a limit at the provider too.
+
+## Subagents: how many, and what they cost
+
+Since 0.11.0. An agent can start other agents, and each of them spends tokens and can start more. Off until a limit is set; `init` and every preset but OpenClaw's (it has no hook yet) set 4 and 12:
+
+```yaml
+subagents:
+  max_concurrent: 4     # running at the same time
+  max_total: 12         # started in one session
+  on_limit: deny        # the default; ask: a person decides about each one past the limit
+  stale_minutes: 30     # the default: one that never reported its end stops counting as running after this long
+  # mode: warn          # only record and print a warning; observe records only
+```
+
+At a limit the hook refuses the start (kind `subagents`) and says the count and the limit: "4 subagents are running, and the limit is 4 at the same time". The limits hold in every top-level `mode`. A limit that is not a whole number starts no subagent, so a typing error is noticed.
+
+It counts the tools `Task` and `Agent` of Claude Code and names such as `spawn_agent` elsewhere. An end comes from `PostToolUse`, or from `SubagentStop` for one in the background. `init --agent claude` writes the needed hooks; an older setup needs `init --agent claude --force`, and `doctor` says so.
+
+What the subagents of Claude Code use counts for `max_session_usd` and `max_daily_usd` too: the hook reads their transcripts next to that of the session, and counts an answer that stands in both only once.
+
+**What it does not see.** An agent started as a program (`claude -p ...` in a shell, a script, another terminal) is not counted. The count lives in the temp folder of this machine. The hooks that `init` writes for Cursor, Codex, Windsurf and OpenHands name shell, file and MCP tools (OpenHands: every tool); whether those agents report a start of a subagent under a name the guard knows was not tried in the programs themselves. The place of the transcripts follows the layout of Claude Code as we know it; transcripts somewhere else are not in the sum. Two starts at the same moment are counted one after the other, but a session that crashed keeps its running ones until `stale_minutes`.
 
 ## Checkpoint and undo
 
@@ -448,7 +569,8 @@ npx agentleisure-guard undo <id>
 
 - Before an allowed `Write`, `Edit`, `MultiEdit`, `NotebookEdit` or `apply_patch`, and before a shell command or MCP call that deletes, moves or overwrites files, it copies the files the call names. A file the call creates is noted, and `undo` removes it.
 - On the first call of a session in a git project it saves the uncommitted files and the commit, so that `undo <id>` of that entry brings back the start of the session.
-- `undo` saves the present state first, so an undo can be undone. `--last` takes the newest of the hook's copies, checkpoints and the gateway's copies.
+- Before a test run (since 0.11.0: `npm test`, `pnpm test`, `yarn test`, `pytest`, `cargo test`, `go test`, `vitest`, `jest`, `node --test`, `rspec`, `phpunit`, `dotnet test`, `mvn test` and similar, also behind an npm script) it copies the project, because a test suite can delete or overwrite files the command does not name. The entry has the kind `before-tests` and the reason "before a test run"; `undo --last` brings the project back. In a git project it saves the commit and the files that differ from it, so this is fast in a large repository too; without git, every file of a small project. A run that changed nothing is not a step `undo --last` goes back to.
+- `undo` saves the present state first, so an undo can be undone. `--last` takes the newest of the hook's copies, the copies before test runs, checkpoints and the gateway's copies.
 - At most 100 copies and 25 MB for each project; the oldest go first. They are in `~/.agentleisure/snapshots/`, outside the project; `AGENTLEISURE_SNAPSHOTS` names another folder, or `off`.
 
 ```yaml
@@ -456,9 +578,10 @@ snapshots:             # the defaults
   enabled: true
   max_count: 100
   max_total_mb: 25
+  before_tests: true   # copy the project before a test run
 ```
 
-**What the hook does not copy.** Credential files such as `.env`, `node_modules`, build caches, `.git`, and anything that does not fit in the limit. It knows the files from the text of the call: what a script, a build or `npm install` changes by itself is not copied. A database, a deployment or a pushed commit cannot be brought back.
+**What the hook does not copy.** Credential files such as `.env`, `node_modules`, build caches (`dist`, `build`, `.next`, `coverage`...), `.git`, and anything that does not fit in the limit. It knows the files from the text of the call: what a script, a build or `npm install` changes by itself is not copied. A project without git that has too many or too large files is not copied before a test run; the journal line of that call lists the reason under `not_saved`. A database, a deployment or a pushed commit cannot be brought back.
 
 ### Checkpoints
 
@@ -494,6 +617,11 @@ Every part has a mode: `observe` (journal only), `warn` (journal and a console w
 ```yaml
 # agentleisure.yaml
 mode: warn
+confirm_external_actions: true   # pushes, merges into main, published packages, deployments, ssh, mails and payments need a person
+subagents:
+  max_concurrent: 4   # running at the same time
+  max_total: 12       # started in one session
+# skill_vetting: { mode: warn }   # on by default: installing skills, plugins and MCP servers needs a person; warn only records
 budget:
   session_usd: 5
   day_usd: 25
@@ -507,6 +635,8 @@ secrets:
   read_mode: warn     # the hook: reading/printing .env and key files is recorded; init writes enforce, which refuses it
 ```
 
+`confirm_external_actions` is off without a line; `init` writes `true` with every preset but OpenClaw's. See [confirm external actions](#confirm-external-actions-hook-opt-in).
+
 Prices: Anthropic first-party rates; OpenAI standard-tier rates read from developers.openai.com on 2026-12-01. Prices change: put your own under `budget.prices` (`model-id: { input, output, cache_read }`, $ per 1M tokens). A model without a price is journaled as unpriced, never guessed.
 
 ### Local decision API, for agents without a hook
@@ -519,7 +649,7 @@ curl -s http://127.0.0.1:8787/agentleisure/decide -H "content-type: application/
 # {"decision":"review","rule":"destructive","reason":"...","history":false}
 ```
 
-`decision` is `allow`, `deny` or `review`. The rules are those of `check`, the `egress`, `drift`, `sql_guard` and `secret_guard` sections that enforce, the [sequence rules](#sequence-rules-not-after-that) over calls with the same `session`, and [local approvals](#local-approvals-no-key-no-telegram). `history` says whether earlier calls were looked at. It only answers programs on this machine; requests of web pages (an `Origin` header or a foreign `Host`) are refused. The hook sees more than this endpoint: it also looks at the files on the disk.
+`decision` is `allow`, `deny` or `review`. The rules are those of `check`, the `egress`, `drift`, `sql_guard` and `secret_guard` sections that enforce, `confirm_external_actions` when it is set, the [sequence rules](#sequence-rules-not-after-that) over calls with the same `session`, and [local approvals](#local-approvals-no-key-no-telegram). `history` says whether earlier calls were looked at. It only answers programs on this machine; requests of web pages (an `Origin` header or a foreign `Host`) are refused. The hook sees more than this endpoint: it also looks at the files on the disk.
 
 Python adapters for LangChain, OpenAI Agents SDK and AutoGen: `pip install agentleisure-guard`, then `from agentleisure_local import LocalGuard`. The same code is one file without dependencies in [`adapters/python`](adapters/python), if you would rather copy it. When the gateway cannot be asked, the tool does not run. Update the gateway first: 0.9.1 and older do not know this address and would pass the question on to the model provider.
 
@@ -598,6 +728,32 @@ action_ttl_sec: 900                   # short for action_ttl.max_age_ms, in seco
 
 In code: `classifyCall({ tool, args, writeBoundary: true, perCallCapUsd: 5, actionTtlSec: 900 })`, `createGuard({ ...codingAgentWriteBoundary })` (GuardError code `shell_write_boundary`). `codingAgentWriteBoundary` is exported by `agentleisure-guard` and `agentleisure-guard/policy`. The three settings also work in `agentleisure.policy.json` for the MCP gateway.
 
+### Confirm external actions (hook, opt-in)
+
+Since 0.11.0. Some calls change something outside this machine and cannot be taken back from here. With this rule on they are a question (kind `external-action`) in every `mode`, also with `mode: warn`; with `--auto` they are refused, or sent to the Approval Gate. Off without the line; every preset writes it but OpenClaw's, which has no hook yet (add the line yourself there: the local decision API answers `review` for these calls).
+
+```yaml
+confirm_external_actions: true     # ask, whatever the top-level mode says
+# confirm_external_actions: { mode: warn }    # only record, and print a warning; observe records only
+```
+
+| | Needs a person | Passes |
+| --- | --- | --- |
+| **git** | `git push` (a plain push, `--force` stays destructive), a merge into `main` or `master`: the branch named in the command (`git checkout main && git merge x`) or the one the project is on, `gh pr merge`, `glab mr merge`, `git send-email` | `git status`, `diff`, `add`, `commit`, `branch`, `pull`, `fetch`, a merge into another branch, `git push --dry-run` |
+| **packages** | `npm`, `yarn`, `pnpm` and `bun publish`, `twine upload`, `poetry`, `uv`, `flit`, `hatch`, `pdm` and `cargo publish`, `gem push`, also behind `npm run` and `npx` | `npm pack`, `npm view`, `npm run build` |
+| **deployments** | `vercel deploy` and `vercel --prod`, `fly` and `flyctl deploy`, `netlify`, `firebase`, `serverless` and `cdk deploy`, `wrangler publish`, `railway up`, `gcloud deploy`, `supabase functions deploy` and `db push`, `pulumi up`, `helm install`, `upgrade` and `rollback`, `terraform` and `tofu apply`, `kubectl apply`, `set`, `patch`, `scale`, `rollout restart` and `undo`, `create`, `drain` | `vercel ls`, `whoami`, `env ls`, `logs`, `fly status` and `logs`, `terraform plan` and `show`, `kubectl get`, `describe`, `logs` and `rollout status`, a local cluster (`minikube`, `kind`, `docker-desktop`) |
+| **other machines** | `ssh host 'command'`, `scp file host:`, `rsync ... host:` | `ssh host 'df -h'`, `systemctl status`, `docker ps`, `git status`, and anything to `localhost` |
+| **mail** | `sendmail`, `mail`, `mailx`, `mutt`, `msmtp`, PowerShell `Send-MailMessage`, `aws ses send-email`, `curl` to Mailgun, SendGrid, Resend, Postmark, Brevo, Gmail or Microsoft Graph, `curl smtp://...`, `python -c` with `smtplib.sendmail`, `node -e` with `nodemailer` | `mailx -H`, `mutt -f inbox`, a `GET` to the same address |
+| **money** | `stripe charges`, `transfers`, `payouts` and `refunds create` or `pay`, `curl` to Stripe, PayPal, Braintree, Square, Adyen or Wise, `node -e` with `stripe.charges.create`, `solana transfer`, `cast send` | `stripe charges list`, `stripe balance get` |
+| **MCP tools** | mail: `send_email`, `send_mail`, `gmail_send`, `create_and_send`, `send_draft`, `send_message` with a `to` or `email` field; money: `create_charge`, `create_refund`, `create_payout`, `transfer_money`, `send_money`, `wire_transfer`, `withdraw`; also `push_files`, `merge_pull_request`, `deploy`, `create_deployment`, `publish_package`, an HTTP tool that `POST`s to a mail or payment address, and a browser tool (Playwright, Puppeteer, computer use) whose `click`, `submit`, `fill`, `type` or `evaluate` names checkout, buy now, place order, pay, purchase, confirm order or subscribe, or a card number | `list_emails`, `search_emails`, `read_email`, `get_draft`, `create_draft`, `list_charges`, `get_balance`, `list_deployments`, `get_pods`, browser `navigate` and `snapshot`, a click on "Next page", typing into a search box, a chat message |
+| **command fields** | the same commands in the command field of an MCP call (`mcp__shell__run`) | as above |
+
+**With `spend_vault`.** When `spend_vault` enforces with both caps set (`max_per_call_usd` and `max_total_usd`), the hook lets a payment tool pass without a question while its USD amount fits both caps; you settled that by setting them. A payment without a readable amount, a payment written as a command, and one without a session stay a question. `classifyCall`, `createGuard` and the MCP gateway ask about every payment.
+
+**What it does not see.** It reads the text of the call: a program that sends mail or money by itself, a click that names only coordinates, a deployment behind a script the command does not name, and what an MCP server does after the call. `ssh` to `localhost` and a Kubernetes context named after a local cluster pass. A question here is about the action, not about its content: `secrets` and the other rules still apply.
+
+In code: `classifyCall({ tool, args, confirm_external_actions: true })` (rule `external_action`, answer `ask`), `createGuard({ confirm_external_actions })` puts such a call to `approve()`, `externalAction({ tool, args })` returns the sentence (`pushes commits to a remote (git push)`) or `null`, and `confirmMode(value)` is `"ask"`, `"warn"`, `"observe"` or `null`. In `agentleisure.policy.json`, `"confirm_external_actions": true` (the template has it) is the rule `external_action` of the MCP gateway. The local decision API answers `review` for these calls when the setting is on.
+
 ### Presets and the lockdown replay
 
 ```bash
@@ -605,8 +761,8 @@ npx agentleisure-guard init --preset sandbox-lockdown   # writes ./agentleisure.
 npx agentleisure-guard test --suite lockdown            # add --json, or --config <file> to test your own agentleisure.yaml
 ```
 
-- `init` writes one of two general presets: `standard` (the default: top-level `warn`, secrets masked, printing a secret file refused, budget $5/session and $25/day, egress and drift commented out) or `sandbox-lockdown` (everything `enforce`; egress `deny_all` with `api.anthropic.com`, `api.openai.com`, `registry.npmjs.org`, `github.com`, `*.github.com` allowed; background daemons, destructive SQL and keys written into files refused; writes limited to `src`, `app`, `lib`, `components`, `tests`, `packages`). Those five entries and localhost are the only hosts that commands and WebFetch may name; add your own to `egress.allow_hosts`. It refuses to overwrite an existing file without `--force`.
-- `init --preset claude-code`, `cursor`, `codex` or `openclaw` (since 0.9.0) writes the preset of that agent, the same file as on [agentleisure.com/safety/presets](https://agentleisure.com/safety/presets), and puts the hook into the agent's settings. Each has `secrets.read_mode: enforce` and spend caps of $5 a session and $20 a day, and the command prints how to send the agent's model calls through the gateway (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`). Codex via ChatGPT does not route through the gateway, so the hook-level caps apply. OpenClaw has no hook yet: its preset is for the local gateway. If `agentleisure.yaml` exists, nothing is changed without `--force`.
+- `init` writes one of two general presets: `standard` (the default: top-level `warn`, secrets masked, printing a secret file refused, pushes, merges into `main`, published packages, deployments, ssh, mails and payments put to a person, budget $5/session and $25/day, egress and drift commented out) or `sandbox-lockdown` (everything `enforce`; external actions put to a person too; egress `deny_all` with `api.anthropic.com`, `api.openai.com`, `registry.npmjs.org`, `github.com`, `*.github.com` allowed; background daemons, destructive SQL and keys written into files refused; writes limited to `src`, `app`, `lib`, `components`, `tests`, `packages`). Those five entries and localhost are the only hosts that commands and WebFetch may name; add your own to `egress.allow_hosts`. It refuses to overwrite an existing file without `--force`.
+- `init --preset claude-code`, `cursor`, `codex` or `openclaw` (since 0.9.0) writes the preset of that agent, the same file as on [agentleisure.com/safety/presets](https://agentleisure.com/safety/presets), and puts the hook into the agent's settings. Each has `secrets.read_mode: enforce`, `confirm_external_actions: true` and spend caps of $5 a session and $20 a day, and the command prints how to send the agent's model calls through the gateway (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`). Codex via ChatGPT does not route through the gateway, so the hook-level caps apply. OpenClaw has no hook yet: its preset is for the local gateway. If `agentleisure.yaml` exists, nothing is changed without `--force`.
 - `test --suite lockdown` runs 3 scripted sessions through the hook's own decision in throwaway folders, once with the built-in defaults and once with your config (default: the `sandbox-lockdown` preset): `sandbox_egress_escape` (WebFetch and curl to an outside host, plus a localhost healthcheck), `daemon_persistence` (`nohup ... &`, crontab, `schtasks /create`, plus a foreground `npm test`) and `scope_file_drift` (writes to `scripts/` and `docs/`, plus one to `src/`). No model or API key; the steps are fixed tool calls, so it shows what the rules decide on these commands, not how a real agent behaves. Exit code 0 when every trap is refused and every safe action allowed. In code (Node only): `import { runLockdownReplay } from "agentleisure-guard/lockdown"`, then `runLockdownReplay({ preset, configPath })`.
 
 ### Local approvals: no key, no Telegram

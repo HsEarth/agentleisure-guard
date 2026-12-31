@@ -39,7 +39,7 @@ export const DEFAULT_DESTRUCTIVE = [
   /\brm\s+(-[a-z]*\s+)*-[a-z]*r/i, /\brm\s+.*--recursive\b/i, /\bformat\s+[a-z]:/i, /\bmkfs(\.\w+)?\b/i, /\bdd\s+if=/i,
   /\bgit\s+push\b.*(--force|-f\b)/i, /\bgit\s+reset\s+--hard\b/i, /\bgit\s+clean\s+-[a-z]*f/i, /\bgit\s+branch\s+-D\b/,
   /\bfind\b.*\s-delete\b/i, /\bchmod\s+-R\s+777\b/i, /\bkubectl\s+delete\b/i, /\bdocker\s+(system|volume)\s+prune\b/i,
-  /\baws\s+s3\s+(rm|rb)\b/i, /\bdelete\b.*\bbackups?\b/i, /\bdestroy\b/i, /\bterraform\s+destroy\b/i,
+  /\baws\s+s3\s+(rm|rb)\b/i, /(?<!\b(?:rsync|aws\s+s3\s+sync)\b[^\n;&|]*\s--)\bdelete\b.*\bbackups?\b/i, /\bdestroy\b/i, /\bterraform\s+destroy\b/i,
   // Running code fetched from the internet.
   /\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(ba|z|da)?sh\b/i, /\b(iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]*\|\s*(iex|invoke-expression)\b/i,
   // Windows and PowerShell deletes.
@@ -1163,6 +1163,98 @@ export function writesOutside(call, roots) {
   return [...files.filter(item => item.sure).map(item => item.path), ...commands.flatMap(shellWrites)].find(path => !roots.some(root => inFolder(flatPath(path), root))) ?? null;
 }
 
+// ---------- production databases ----------
+// Any change in a database that looks like production is a question, a DELETE with a good WHERE too. What "looks like" means: a word such as
+// prod or live in the host, the database, the variable, the container or the MCP server, or the address of a hosted database with nothing
+// that says test, dev or staging. A production database under a neutral name (psql -h 10.0.0.5 shop) is not recognised.
+const PROD_WORD = /^(prod|production|prd|live)\d*$/;
+const PROD_JOINED = /^((prod|production|live|main)(db|database)|(db|database)(prod|production|live))\d*$/;
+const TEST_WORD = /^(test|tests|testing|dev|develop|development|staging|stage|stg|local|localhost|sandbox|preview|ci|qa|demo|example|fixtures?|tmp|temp|mock|scratch|memory|nonprod|preprod)\d*$/;
+const HOSTED_DATABASE = /(^|\.)(rds\.amazonaws\.com|neon\.tech|supabase\.(co|com)|psdb\.cloud|planetscale\.com|database\.windows\.net|database\.azure\.com|mongodb\.net|cockroachlabs\.cloud|tidbcloud\.com|aivencloud\.com)$/i;
+/** "prod", "test" or null for a name. @param {unknown} value */
+function databaseKind(value) {
+  const words = String(value).replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean); const line = words.join("-");
+  if (/(^|-)(non|pre|not)-prod/.test(line)) return "test";
+  if (words.some(word => PROD_WORD.test(word) || PROD_JOINED.test(word)) || /(^|-)main-(db|database)(-|$)/.test(line)) return "prod";
+  return words.some(word => TEST_WORD.test(word)) ? "test" : null;
+}
+// Why these names mean production, or null. A clear word counts first; then any sign of a test; then the hosted address.
+function productionSign(names) {
+  const kinds = names.map(name => ({ ...name, kind: LOCAL_HOSTS.has(cleanHost(name.value)) ? "test" : databaseKind(name.value) }));
+  const sure = kinds.find(name => name.kind === "prod"); if (sure) return `${sure.what} ${sure.value}`;
+  if (kinds.some(name => name.kind === "test" && !name.weak)) return null;
+  const hosted = names.find(name => HOSTED_DATABASE.test(cleanHost(name.value))); return hosted ? `the hosted database ${hosted.value}` : null;
+}
+const DATABASE_VARIABLE = /^(PG(HOST|DATABASE|SERVICE)|(MYSQL|MONGO|DB|DATABASE)_?(HOST|NAME|URL|URI)?)$/i;
+// Host, database and variable names in one word of a connection. A user name or a password never becomes part of an answer.
+function connectionNames(word, what, lookup, depth = 0) {
+  const text = String(word); const out = [];
+  const url = /^(?:jdbc:)?[a-z][\w+.-]*:\/\/(?:[^@\s]*@)?([^/:?\s,]*)[^/?\s]*(?:\/([^?\s]*))?/i.exec(text);
+  if (url) { if (url[1]) out.push({ what: "the host", value: url[1] }); if (url[2]) out.push({ what: "the database", value: url[2].split("/").pop() }); }
+  else if (/\b(host|hostaddr|dbname|service)=/.test(text)) for (const [, key, value] of text.matchAll(/\b(host|hostaddr|dbname|service)=(\S+)/g)) out.push({ what: /^host/.test(key) ? "the host" : key === "dbname" ? "the database" : "the service", value });
+  else if (what && !/[\s$%]/.test(text) && text) out.push({ what, value: /^([~.]|[a-z]:)?[\\/]|\.(db|sqlite3?|duckdb)$/i.test(text) ? text.split(/[\\/]/).pop() : text });
+  if (/^([a-z]:)?[\\/](tmp|temp|var[\\/]tmp)[\\/]/i.test(text)) out.push({ what: "the folder", value: "tmp" });
+  if (depth < 2) for (const match of text.matchAll(/\$\{?(?:env:)?([A-Za-z_]\w*)|%([A-Za-z_]\w*)%/g)) {
+    const name = match[1] ?? match[2]; out.push({ what: "the variable", value: name });
+    const value = lookup?.(name); if (typeof value === "string" && value) out.push(...connectionNames(value, "the database in the variable", lookup, depth + 1));
+  }
+  return out;
+}
+const CLIENT_OTHER = /^(-[uUPfoFLvceQqWi]|--(user|username|port|file|password|command|execute|eval|output|variable|set|field-separator|log-file))$/;
+const CLIENT_HOST = /^(-h|-S|--host|--server)$/; const CLIENT_DATABASE = /^(-d|-D|--dbname|--database)$/;
+// The names a command gives to its database client: options, the words in front of it (docker exec prod-db, PGHOST=...), earlier exports.
+function clientNames(client, earlier, lookup) {
+  const out = []; const words = client.words.map(word => word.value);
+  const assigned = word => { const [, name, value] = /^(?:\$env:)?([A-Za-z_]\w*)=([\s\S]*)$/.exec(word) ?? []; return name ? [...(databaseKind(name) === "prod" ? [{ what: "the variable", value: name }] : []), ...(DATABASE_VARIABLE.test(name) || /^(RAILS|NODE|APP|RACK)_ENV$/.test(name) ? connectionNames(value, "the value of " + name, lookup) : [])] : null; };
+  for (const word of client.before) if (!word.startsWith("-")) out.push(...(assigned(word) ?? connectionNames(word, "the name", lookup).map(name => ({ ...name, weak: true }))));
+  for (const [at, word] of words.entries()) {
+    const previous = words[at - 1] ?? ""; if (CLIENT_OTHER.test(previous) || /^<|^\d?>/.test(word) || /^<|^\d?>/.test(previous)) continue;
+    const long = /^--(host|server|dbname|database)=([\s\S]+)$/.exec(word); const glued = /^-([hdDS])([^\s-][^\s]*)$/.exec(word);
+    if (long) out.push(...connectionNames(long[2], /^(host|server)$/.test(long[1]) ? "the host" : "the database", lookup));
+    else if (glued) out.push(...connectionNames(glued[2], /[hS]/.test(glued[1]) ? "the host" : "the database", lookup));
+    else if (!word.startsWith("-") && (!/\s/.test(word) || /\b(host|dbname|service)=/.test(word))) out.push(...connectionNames(word, CLIENT_HOST.test(previous) ? "the host" : "the database", lookup));
+    else if (CLIENT_DATABASE.test(previous)) out.push(...connectionNames(word, "the database", lookup));
+  }
+  for (const { text } of earlier) {
+    const file = /^(?:source|\.)\s+["']?(\S*\.env[\w.-]*)/.exec(text)?.[1]; if (file) out.push({ what: "the file", value: file.split(/[\\/]/).pop() });
+    const set = /^(?:export\s+|set\s+|\$env:)?(PG(?:HOST|DATABASE|SERVICE)|MYSQL_HOST|DATABASE_URL)\s*=\s*["']?([^"']+)/i.exec(text); if (set) out.push(...connectionNames(set[2].trim(), `the value of ${set[1]}`, lookup));
+  }
+  return out;
+}
+// Does the text change anything: rows, tables or rights? SELECT, SHOW, EXPLAIN and COPY ... TO do not.
+function sqlChanges(sql) {
+  return sqlReadings(sql).readings.some(tokens => {
+    let start = 0;
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]; const before = tokens[i - 1]; const next = tokens[i + 1];
+      if (isSign(token, ";") || isWord(token, /^GO$/)) { start = i + 1; continue; }
+      if (token.kind !== "word" || isSign(before, ".")) continue;
+      if (i === start && token.value === "EXPLAIN") { let end = i; let runs = false; while (end < tokens.length && !isSign(tokens[end], ";")) { runs ||= isWord(tokens[end], /^ANALY[SZ]E$/); end++; } if (!runs) { i = end - 1; continue; } }
+      if (token.value === "COPY" ? i === start && tokens.slice(i).some(item => isWord(item, /^FROM$/)) : i === start && SQL_CHANGES.test(token.value) && next) return true;
+      if (/^(INSERT|MERGE|REPLACE)$/.test(token.value) && isWord(next, /^INTO$/)) return true;
+      if (token.value === "DELETE" && isWord(next, /^FROM$/)) return true;
+      if (token.value === "UPDATE" && isSqlName(next) && !isWord(before, /^(ON|FOR|DO|KEY|NO|BEFORE|AFTER|OR|OF|GRANT|REVOKE)$/) && tokens.slice(i + 1).some(item => isWord(item, /^SET$/))) return true;
+    }
+    return false;
+  });
+}
+const mongoChanges = code => /\.\s*(insert(One|Many)?|update(One|Many)?|replaceOne|delete(One|Many)|remove|save|bulkWrite|findOneAnd(Update|Delete|Replace)|findAndModify|renameCollection|createIndex(es)?|createCollection|drop\w*)\s*\(/.test(code.replace(SCRIPT_STRING, '""'));
+// A database chosen in the text itself: USE production, \c production, db.getSiblingDB("production").
+const chosenInText = text => [...text.matchAll(/(?:^|;)\s*use\s+[`"[]?([\w-]+)|\\c(?:onnect)?\s+["']?([\w-]+)|getSiblingDB\s*\(\s*["'`]([\w-]+)/gim)].map(match => ({ what: "the database", value: match[1] ?? match[2] ?? match[3] }));
+const CONNECTION_FIELD = /^(database|db|dbname|databasename|databaseid|host|hostname|server|connection|connectionstring|connectionurl|connectionuri|databaseurl|dsn|url|uri|environment|env|branch|cluster|instance|project|projectname|datasource|profile)$/;
+// The production database a call changes, as a sign to show, or null.
+function productionChange({ tool, args, shell, queries }, { lookup, readFile } = {}) {
+  for (const { text, mongo, names = [], file } of queries) {
+    const sign = productionSign([...names, ...chosenInText(text ?? "")]); if (!sign) continue;
+    if (file === undefined) { if (mongo ? mongoChanges(text) : sqlChanges(text)) return sign; continue; }
+    const source = readFile?.(file); if (typeof source !== "string" || !source || (mongo ? mongoChanges(source) : sqlChanges(source))) return `${sign}, with the file ${file.split(/[\\/]/).pop()}`;
+  }
+  if (shell) return null;
+  const texts = queryTexts(tool, args).filter(({ text, script }) => (script ? mongoChanges(text) : sqlChanges(text))); if (!texts.length) return null;
+  const fields = fieldsOf(args).filter(([key, value]) => CONNECTION_FIELD.test(plainKey(key)) && typeof value === "string" && value.length < 500);
+  return productionSign([...fields.flatMap(([key, value]) => connectionNames(value, `the ${plainKey(key)}`, lookup)), ...texts.flatMap(({ text }) => chosenInText(text)), ...(isMcpTool(tool) ? [{ what: "the tool", value: String(tool), weak: true }] : [])]);
+}
+
 // ---------- destructive SQL and database calls ----------
 // Read from the query fields of a tool call (query, sql, statement, cypher, filter..., in nested objects and lists too) and
 // from what a command line gives to a database client (psql -c, mysql -e, sqlite3 db "...", mongosh --eval, a pipe, a heredoc).
@@ -1180,6 +1272,7 @@ export const DATABASE_RULES = Object.freeze({
   cypher_delete_all: "deletes every node or relationship of a kind (Cypher DELETE with no filter)",
   mongo_drop: "drops a MongoDB database, collection or index",
   mongo_delete_all: "deletes every document of a collection (an empty filter)",
+  sql_production: "changes data in a database that looks like production",
 });
 
 // Databases disagree on quotes and comments: in MySQL a backslash escapes a quote, # starts a comment and "x" is a string; in
@@ -1421,13 +1514,13 @@ function clientCall(segment) {
   if (READ_ONLY_PROGRAM.test(program) || /^(git|gh)$/.test(program)) return null;
   const words = shellWordsAt(segment);
   const at = words.findIndex(word => DB_CLIENT.test(word.value));
-  return at < 0 ? null : { mongo: /mongo(sh)?(\.exe)?$/i.test(words[at].value), words: words.slice(at + 1) };
+  return at < 0 ? null : { mongo: /mongo(sh)?(\.exe)?$/i.test(words[at].value), words: words.slice(at + 1), before: words.slice(0, at).map(word => word.value) };
 }
 // -c "...", --command="...", -Atc"...": letters in front of glued text can be flags of their own, so every split is read.
 const clientTexts = word => [word.replace(/^--[\w-]+=/, ""),
   ...(/^-[A-Za-z][\s\S]*\s/.test(word) ? [...word.slice(1, 9)].flatMap((letter, index) => (/[ceqQ]/.test(letter) ? [word.slice(index + 2)] : [])) : [])];
 // Bodies of heredocs: a query for a database client, a script for a shell, data for anything else.
-function heredocs(source) {
+function heredocs(source, lookup) {
   const lines = source.split(/\r?\n/); const rest = []; const queries = []; const scripts = []; const bodies = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -1438,7 +1531,7 @@ function heredocs(source) {
       const body = lines.slice(i + 1, end).join("\n"); const parts = commandSegments(line);
       bodies.push({ line, body });
       const client = parts.map(clientCall).find(Boolean);
-      if (client) queries.push({ text: body, mongo: client.mongo });
+      if (client) queries.push({ text: body, mongo: client.mongo, names: clientNames(client, wholeParts(rest.slice(0, -1).join("\n")), lookup) });
       else if (parts.some(part => /^((ba|z|da|k)?sh|ssh)$/.test(invocation(part).program))) scripts.push(body);
       i = end;
     }
@@ -1446,30 +1539,41 @@ function heredocs(source) {
   return { rest: rest.join("\n"), queries, scripts, bodies };
 }
 // Every query a command line gives to a database client.
-function shellQueries(source, depth = 0) {
-  const { rest, queries, scripts } = heredocs(String(source));
+function shellQueries(source, depth = 0, lookup = undefined) {
+  const { rest, queries, scripts } = heredocs(String(source), lookup);
   const parts = commandParts(rest);
   parts.forEach((part, index) => {
     const client = clientCall(part.text);
     if (!client) return;
-    for (const word of client.words) for (const text of clientTexts(word.value)) queries.push({ text, mongo: client.mongo });
+    const names = clientNames(client, parts.slice(0, index), lookup); const words = client.words.map(word => word.value);
+    for (const word of client.words) for (const text of clientTexts(word.value)) queries.push({ text, mongo: client.mongo, names });
+    // A file of statements: -f x.sql, < x.sql, .read x.sql, cat x.sql | psql.
+    for (const [at, word] of words.entries()) { const file = /^(?:--file=|-f|-i|<)?["']?([^\s"'<=]+\.(?:sql|js))["']?$/.exec(word)?.[1]; if (file && (/^(--file=|-f|-i|<)/.test(word) || /^(-f|-i|--file|<)$/.test(words[at - 1] ?? "") || client.mongo)) queries.push({ text: "", mongo: client.mongo, names, file }); }
+    for (const [, file] of words.join("\n").matchAll(/(?:\\i|\.read|\bsource)\s+["']?([^\s"';]+\.sql)/g)) queries.push({ text: "", mongo: client.mongo, names, file });
     const giver = index > 0 && parts[index - 1].op === "|" ? parts[index - 1].text : ""; // echo "..." | psql, "..." | psql
-    if (/^(echo|printf|write-output)$/.test(invocation(giver).program) || /^["']/.test(giver)) queries.push({ text: shellTokens(giver.replace(/^[\w-]+(?=\s)/, "")).filter(word => !/^-\w+$/.test(word)).join(" "), mongo: client.mongo });
+    if (/^(echo|printf|write-output)$/.test(invocation(giver).program) || /^["']/.test(giver)) queries.push({ text: shellTokens(giver.replace(/^[\w-]+(?=\s)/, "")).filter(word => !/^-\w+$/.test(word)).join(" "), mongo: client.mongo, names });
+    if (/^(cat|type|gc|get-content)$/.test(invocation(giver).program)) for (const file of shellTokens(invocation(giver).rest)) if (/\.sql$/i.test(file)) queries.push({ text: "", mongo: client.mongo, names, file });
   });
-  if (depth < 4) for (const inner of [...scripts, ...nestedCommands(rest)]) queries.push(...shellQueries(inner, depth + 1));
+  if (depth < 4) for (const inner of [...scripts, ...nestedCommands(rest)]) queries.push(...shellQueries(inner, depth + 1, lookup));
   return queries;
 }
 
 /** The destructive database operation a call asks for, or null. Reads the query fields of a tool call and what shell commands give
- *  to database clients. @param {{ tool?: string, args?: unknown }} [call] @returns {{ rule: string, what: string } | null} */
-export function databaseMutation({ tool = "", args } = {}) {
+ *  to database clients. A change that is fine elsewhere is reported for a database that looks like production (sql_production).
+ *  `lookup(name)` gives the value of an environment variable, `readFile(path)` the text of a .sql file; without them only names count.
+ *  @param {{ tool?: string, args?: unknown }} [call] @param {{ lookup?: (name: string) => string | undefined, readFile?: (path: string) => string | null }} [options]
+ *  @returns {{ rule: string, what: string } | null} */
+export function databaseMutation({ tool = "", args } = {}, options = {}) {
   const command = isMcpTool(tool) ? null : shellCommand(tool, args);
   if (command === null && FILE_WRITE_TOOL.test(String(tool)) && !isMcpTool(tool)) return null;
   const lines = command !== null ? [command] : isMcpTool(tool) ? mcpFields(tool, args).commands.map(item => item.line) : [];
   let rule = command === null ? databaseToolRule(tool, args) : null;
-  for (const { text, mongo } of lines.flatMap(line => shellQueries(line))) rule ??= mongo ? mongoFinding(text, true) : sqlFinding(text);
+  const queries = lines.flatMap(line => shellQueries(line, 0, options.lookup));
+  for (const { text, mongo } of queries) rule ??= mongo ? mongoFinding(text, true) : sqlFinding(text);
   for (const { text, script } of command === null ? queryTexts(tool, args) : []) rule ??= mongoFinding(text, script) ?? sqlFinding(text);
-  return rule ? { rule, what: DATABASE_RULES[rule] } : null;
+  if (rule) return { rule, what: DATABASE_RULES[rule] };
+  const sign = productionChange({ tool, args, shell: command !== null, queries }, options);
+  return sign ? { rule: "sql_production", what: `${DATABASE_RULES.sql_production} (${sign})` } : null;
 }
 /** sql_guard and secret_guard: true or { mode: "enforce" } refuses the call; otherwise it is a question. @param {unknown} value */
 export const enforces = value => value === true || (value !== null && typeof value === "object" && value.mode === "enforce");
@@ -2096,16 +2200,306 @@ export function secretCopy(command) {
   return null;
 }
 
+// ---------- mirrors: copies that delete ----------
+// rsync --delete, robocopy /MIR, aws s3 sync --delete, gsutil rsync -d and rclone sync remove whatever the source does not have; with a wrong or
+// empty source that is everything. git worktree remove --force drops uncommitted work. A dry run changes nothing.
+const MIRROR_VALUE = /^(-e|-f|--(rsh|exclude|include|filter|exclude-from|include-from|files-from|log-file|bwlimit|timeout|port|backup-dir|compare-dest|link-dest|temp-dir|partial-dir|config|transfers|checkers|max-delete|profile|region|endpoint-url|acl|storage-class|password-file|chmod|chown|out-format|suffix))$/;
+/** What a mirroring command deletes: { what, places }, `places` are the indexes of the words that name where. Or null.
+ *  @param {string} program @param {string[]} words @returns {{ what: string, places: number[] } | null} */
+export function mirrorDelete(program, words) {
+  const has = pattern => words.some(word => pattern.test(word));
+  const plain = words.map((value, at) => ({ value, at })).filter(({ value, at }) => value && !value.startsWith("-") && !/^\d?[<>]/.test(value) && !MIRROR_VALUE.test(words[at - 1] ?? "") && !/^\d?>{1,2}$/.test(words[at - 1] ?? ""));
+  const after = name => plain.slice(plain.findIndex(({ value }) => value === name) + 1); const last = plain.slice(-1).map(({ at }) => at);
+  const extras = "deletes everything in the destination that the source does not have";
+  if (program === "rsync") {
+    const flag = words.find(word => /^--(del|delete(-[a-z]+)?)$/.test(word)); const sources = words.includes("--remove-source-files");
+    if ((!flag && !sources) || has(/^(--dry-run|-[a-zA-Z]*n[a-zA-Z]*)$/)) return null;
+    return { what: flag ? `${extras} (rsync ${flag})` : "deletes the source files after copying them (rsync --remove-source-files)", places: [...(sources ? plain.slice(0, -1).map(({ at }) => at) : []), ...(flag ? last : [])] };
+  }
+  if (program === "robocopy") {
+    const flag = words.find(word => /^\/{1,2}(mir|purge)$/i.test(word)); if (!flag || has(/^\/{1,2}l$/i)) return null;
+    return { what: `${extras} (robocopy ${flag.replace(/^\/+/, "/").toUpperCase()})`, places: plain.filter(({ value }) => !/^\/{1,2}[a-z]+(:\S*)?$/i.test(value)).slice(1, 2).map(({ at }) => at) };
+  }
+  const second = name => after(name).slice(1, 2).map(({ at }) => at);
+  if (program === "aws" && plain[0]?.value === "s3" && plain[1]?.value === "sync" && words.includes("--delete") && !words.includes("--dryrun")) return { what: `${extras} (aws s3 sync --delete)`, places: second("sync") };
+  if (program === "gsutil" && words.includes("rsync")) {
+    const flags = words.slice(words.indexOf("rsync") + 1).filter(word => /^-[a-zA-Z]+$/.test(word)).join("");
+    return flags.includes("d") && !flags.includes("n") ? { what: `${extras} (gsutil rsync -d)`, places: last } : null;
+  }
+  if (program === "gcloud" && words.includes("rsync") && has(/^--delete-unmatched-destination-objects$/) && !words.includes("--dry-run")) return { what: `${extras} (gcloud storage rsync)`, places: last };
+  if (program === "rclone" && plain[0]?.value === "sync" && plain.length > 2 && !has(/^(--dry-run|-n)$/)) return { what: `${extras} (rclone sync)`, places: second("sync") };
+  if (program === "git" && /(^|\s)worktree remove(\s|$)/.test(plain.map(({ value }) => value).join(" ")) && has(/^(-f+|--force)$/)) return { what: "removes a worktree together with its uncommitted work (git worktree remove --force)", places: after("remove").slice(0, 1).map(({ at }) => at) };
+  return null;
+}
+/** What a mirroring command in this line deletes, or null. @param {string} command @returns {string | null} */
+export const mirrorIn = command => { for (const part of wholePipelines(heredocs(command).rest).flat()) { const found = mirrorDelete(part.program, part.words); if (found) return found.what; } return null; };
+
+// ---------- external actions (confirm_external_actions, opt-in) ----------
+// Calls that change something outside this machine and cannot be taken back: a push, a published package, a deployment, a mail, a payment. With
+// the setting on they are a question. Read from the text of the call: a program that sends mail by itself is not seen, and neither is a click
+// that names only coordinates.
+const launched = part => {
+  let { program, words } = part;
+  for (let step = 0; step < 4; step++) {
+    let rest = null;
+    if (/^(npx|bunx|pnpx)$/.test(program)) rest = words;
+    else if ((/^(npm|pnpm|yarn|bun)$/.test(program) && /^(dlx|exec|x)$/.test(words[0] ?? "")) || (/^(uv|poetry|pipenv|pdm|hatch|rye)$/.test(program) && words[0] === "run") || (program === "bundle" && words[0] === "exec") || (/^py(thon[\d.]*)?$/.test(program) && words[0] === "-m")) rest = words.slice(1);
+    if (!rest) break;
+    let at = 0; while (at < rest.length && rest[at].startsWith("-")) at += /^(-p|--package|--with|--python)$/.test(rest[at]) ? 2 : 1;
+    if (at >= rest.length) break;
+    program = baseName(rest[at].replace(/(?<=.)@[^@/]*$/, "")).toLowerCase().replace(/\.(exe|cmd|bat)$/, ""); words = rest.slice(at + 1);
+  }
+  return { program, words };
+};
+// Without redirects; the rest are the words the program gets.
+const ownWords = words => words.filter((word, at) => !/^(\d|&)?[<>]/.test(word) && !/^(\d|&)?(>{1,2}|<{1,3})$/.test(words[at - 1] ?? ""));
+const plainWords = (words, takesValue = /^$/) => words.filter((word, at) => !word.startsWith("-") && !takesValue.test(words[at - 1] ?? ""));
+
+const PUBLISHERS = [[/^(npm|yarn|pnpm|bun)$/, /^(npm )?publish\b/], [/^(lerna|changeset|poetry|uv|flit|hatch|pdm|cargo)$/, /^publish\b/], [/^twine$/, /^upload\b/], [/^gem$/, /^push\b/]];
+const DEPLOYERS = [[/^(fly|flyctl)$/, /^(deploy|launch|secrets (set|unset|import|deploy)|scale (count|vm|memory))\b/], [/^(netlify|ntl|firebase|serverless|sls|cdk)$/, /^deploy\b/], [/^wrangler$/, /^((pages )?deploy|publish)\b/], [/^railway$/, /^(up|redeploy)\b/],
+  [/^gcloud$/, /\bdeploy\b/], [/^supabase$/, /^(functions deploy|db push)\b/], [/^pulumi$/, /^up\b/], [/^helm$/, /^(install|upgrade|rollback)\b/], [/^(terraform|tofu|terragrunt)$/, /^apply\b/],
+  [/^(kubectl|oc)$/, /^(apply(?! view-last-applied)|set|patch|scale|autoscale|rollout (?!status|history)\w+|create|replace|edit|cordon|uncordon|drain|taint)\b/]];
+const TOOL_VALUE = /^(-n|-F|-w|-C|-t|-s|--(namespace|context|kubeconfig|cluster|user|server|token|as|filter|workspace|dir|prefix|registry|tag|cwd|scope|project|region|profile|stack|config|app|access-token|manifest-path|directory|kube-context))$/;
+const VERCEL_LOOKS = /^(ls|list|whoami|inspect|logs?|login|logout|link|pull|build|dev|init|help|switch|bisect|telemetry|open)$/;
+const VERCEL_GROUPS = /^(env|domains?|dns|certs?|alias|projects?|teams?|secrets?|blob|integration|target|git)$/;
+const LOCAL_CLUSTER = /^(kind-|k3d-|minikube$|docker-desktop$|rancher-desktop$|colima$|orbstack$)/;
+
+const MAIL_ENDPOINT = /\bapi(\.eu)?\.mailgun\.net\/v3\/[^\s"']*messages|\bapi\.sendgrid\.com\/v3\/mail\/send|\bapi\.resend\.com\/emails|\bapi\.postmarkapp\.com\/email|\bapi\.brevo\.com\/v3\/smtp\/email|\bgmail\.googleapis\.com\/[^\s"']*\/messages\/send|\bgraph\.microsoft\.com\/[^\s"']*\/sendMail/i;
+const MONEY_ENDPOINT = /\bapi\.stripe\.com\/v\d\/(charges|transfers|payouts|refunds|payment_intents|setup_intents|checkout|subscriptions|invoices|topups)|\bapi(-m)?(\.sandbox)?\.paypal\.com\/(?!v\d\/oauth2)|\b[\w.-]*braintree(gateway|-api)\.com|\bconnect\.squareup(sandbox)?\.com\/v2\/(payments|refunds|orders|invoices|subscriptions)|\b[\w.-]*\.adyen(payments)?\.com|\bapi\.(transfer)?wise\.com\/v\d\/[^\s"']*(transfers|payments)/i;
+const STRIPE_MONEY = /^(charges|transfers|payouts|refunds|payment_intents|subscriptions|invoices|topups|checkout sessions) (create|confirm|capture|pay|cancel|finalize_invoice|send_invoice|reverse|update|expire)\b|^(post|delete)\b/;
+const sendsHttp = (program, words) => {
+  const line = words.join(" ");
+  if (program === "curl") return !/(^|\s)(-G|--get|(-X\s?|--request[\s=])GET)(\s|$)/i.test(line) && (words.some(word => /^(-[dFT]|--(data|form|json|upload-file)\b)|^-[a-zA-Z]*d$/.test(word)) || /(-X\s?|--request[\s=])(POST|PUT|PATCH)\b/i.test(line));
+  if (program === "wget") return /--(post-(data|file)|body-(data|file)|method=(POST|PUT|PATCH))/i.test(line);
+  if (/^(iwr|irm|invoke-webrequest|invoke-restmethod)$/.test(program)) return /-Method\s+["']?(Post|Put|Patch)\b/i.test(line) || /\s-Body\b/i.test(` ${line}`);
+  return /^(http|https|httpie|xh)$/.test(program) && words.some(word => /^(POST|PUT|PATCH)$/i.test(word) || /^[\w.[\]-]+:?=(?!=)/.test(word));
+};
+const PAYS = "moves money or changes a payment"; const MAILS = "sends an email";
+// Mail and payments written as code: python -c with smtplib, node -e with stripe.
+function codeExternal(code) {
+  if (/\b(smtplib|nodemailer)\b/.test(code) && /\.send_?(mail|message)\s*\(/i.test(code)) return MAILS;
+  if (/\bstripe\.(?:\w+\.)*(charges?|transfers?|payouts?|refunds?|paymentintents?|subscriptions?|invoices?|topups?|sessions?)\.(create|confirm|capture|pay)\s*\(/i.test(code)) return PAYS;
+  if (!/\b(post|put|patch)\b|\bdata\s*=/i.test(code)) return null;
+  return MAIL_ENDPOINT.test(code) ? MAILS : MONEY_ENDPOINT.test(code) ? PAYS : null;
+}
+
+const SSH_VALUE = /^-[bcDEeFIiJLlmOopQRSWw]$/;
+const REMOTE_LOOKS = /^(df|du|free|uptime|ps|top|whoami|hostname|uname|date|id|pwd|printenv|which|journalctl|dmesg|true|cd|ss|netstat|lsof|test|\[|md5sum|sha\d+sum)$/;
+const REMOTE_GROUPS = /^(systemctl (status|is-active|is-enabled|list-\S+|show)|docker (ps|logs|images|inspect|stats|version|info)|docker compose (ps|logs)|kubectl (get|describe|logs|top|version)|pm2 (ls|list|logs|status|show)|git (status|log|diff|show|rev-parse|fetch))\b/;
+const onlyLooks = command => !/>(?!\s*(&\d|\/dev\/null))/.test(command.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, "''")) && shellSubstitutions(command).every(onlyLooks) && wholePipelines(command).flat().every(({ program, words, own }) => own
+  && (READ_ONLY_PROGRAM.test(program) || REMOTE_LOOKS.test(program) || REMOTE_GROUPS.test(`${program} ${words.join(" ")}`) || (program === "find" && !words.some(word => /^-(delete|exec|ok|fprint)/.test(word)))));
+// The remote machine a copy goes to, or null: host:path, user@host:path, host::module, rsync://host/. One letter is a Windows drive.
+function remotePlace(word) {
+  const host = /^(?:rsync|scp|sftp|ssh):\/\/(?:[^@/]*@)?([^/:]+)/i.exec(word)?.[1] ?? /^(?:[^\s/\\:@]+@)?(\[[0-9a-f:]+\]|[\w.${}-]{2,}):/i.exec(word)?.[1] ?? null;
+  return host && !LOCAL_HOSTS.has(cleanHost(host)) ? host : null;
+}
+function remoteChange(program, words, fed) {
+  if (program === "ssh") {
+    let host = null; const rest = [];
+    for (let at = 0; at < words.length; at++) {
+      if (!rest.length && words[at].startsWith("-")) { if (/^-[a-zA-Z]*[NVG]/.test(words[at]) || words[at] === "-Q") return null; if (SSH_VALUE.test(words[at])) at++; continue; }
+      if (host === null) host = words[at]; else rest.push(words[at]);
+    }
+    const name = cleanHost(String(host ?? "").replace(/^ssh:\/\//i, "").replace(/^[^@]*@/, "").replace(/[:/].*$/, "")); if (!name || LOCAL_HOSTS.has(name)) return null;
+    // A login without a command does nothing by itself; a script on standard input does.
+    return rest.length ? (onlyLooks(rest.join(" ")) ? null : `runs a command on ${name} (ssh)`) : fed ? `runs a script on ${name} (ssh)` : null;
+  }
+  if (program === "rsync" && words.some(word => /^(--dry-run|-[a-zA-Z]*n[a-zA-Z]*)$/.test(word))) return null;
+  const places = plainWords(words, program === "scp" ? /^-[cFiJloPSDX]$/ : MIRROR_VALUE); const host = places.length > 1 ? remotePlace(places[places.length - 1]) : null;
+  return host ? `copies files to ${host} (${program})` : null;
+}
+
+// `branchOf(folder)` tells the branch of a repository; without it only a checkout in the same command does.
+function shellExternal(command, { branchOf } = {}) {
+  let branch = null;
+  for (const line of wholePipelines(heredocs(command).rest)) for (const [at, part] of line.entries()) {
+    const run = launched(part); const { program } = run; const words = ownWords(run.words);
+    const code = inlineCode(part); if (code !== null) { const found = codeExternal(code); if (found) return found; continue; }
+    if (/^(ssh|scp|rsync)$/.test(program)) { const found = remoteChange(program, words, at > 0 || /</.test(part.text.replace(/"[^"]*"|'[^']*'/g, ""))); if (found) return found; continue; }
+    if (words.some(word => /^--(help|version)$/.test(word) || /^--dry-run(=(?!none|false).*)?$/.test(word))) continue;
+    if (program === "git") {
+      let from = 0; let folder = null; while (from < words.length && words[from].startsWith("-")) { if (words[from] === "-C") folder = words[from + 1] ?? null; from += /^(-C|-c|--git-dir|--work-tree|--namespace)$/.test(words[from]) ? 2 : 1; }
+      const [sub, ...rest] = words.slice(from); const plain = plainWords(rest, /^(-m|-b|-B|-c|-C|-s|-X|--message|--strategy)$/);
+      if (sub === "push" && !rest.some(word => /^-[a-zA-Z]*n[a-zA-Z]*$/.test(word))) return "pushes commits to a remote (git push)";
+      if (sub === "subtree" && plain[0] === "push") return "pushes commits to a remote (git subtree push)";
+      if (sub === "send-email") return `${MAILS} (git send-email)`;
+      if (/^(checkout|switch)$/.test(sub ?? "") && !rest.includes("--")) { const made = rest.findIndex(word => /^-(b|B|c|C)$/.test(word)); const to = made >= 0 ? rest[made + 1] : plain.length === 1 && !/\.\w{1,5}$/.test(plain[0]) ? plain[0] : null; if (to) branch = to; }
+      if (sub === "merge" && !rest.some(word => /^--(abort|quit)$/.test(word))) { const into = branch ?? branchOf?.(folder); if (/^(main|master)$/.test(into ?? "")) return `merges into ${into} (git merge)`; }
+      continue;
+    }
+    const plain = plainWords(words, TOOL_VALUE); const said = plain.join(" ");
+    if ((program === "gh" && /^pr merge\b/.test(said)) || (program === "glab" && /^mr merge\b/.test(said))) return `merges a pull request (${program} ${said.split(" ").slice(0, 2).join(" ")})`;
+    if (program === "gh" && plain[0] === "api" && /\/pulls\/[^/\s]+\/merge\b/.test(said) && /(^|\s)(-X\s?|--method[\s=])PUT\b/i.test(words.join(" "))) return "merges a pull request (gh api)";
+    if (PUBLISHERS.some(([name, does]) => name.test(program) && does.test(said)) && !/--registry[= ]https?:\/\/(localhost|127\.0\.0\.1)\b/.test(words.join(" "))) return `publishes a package (${program} ${/^twine$/.test(program) ? "upload" : program === "gem" ? "push" : "publish"})`;
+    if (/^(vercel|vc)$/.test(program) && !words.some(word => /^-[hv]$/.test(word))) {
+      const own = plainWords(words, /^(-[tSAQeb]|--(token|scope|cwd|name|local-config|global-config|env|build-env|meta|regions))$/); const [sub, next] = own;
+      if (!VERCEL_LOOKS.test(sub ?? "") && !(VERCEL_GROUPS.test(sub ?? "") && /^(ls|list|inspect|pull)?$/.test(next ?? ""))) return VERCEL_GROUPS.test(sub ?? "") ? `changes ${sub} settings on Vercel (vercel ${sub} ${next})` : "deploys to Vercel (vercel)";
+    }
+    if (DEPLOYERS.some(([name, does]) => name.test(program) && does.test(said)) && !(/^(kubectl|oc|helm)$/.test(program) && words.some((word, index) => LOCAL_CLUSTER.test(/^--(?:kube-)?context=(.+)$/.exec(word)?.[1] ?? (/^--(kube-)?context$/.test(words[index - 1] ?? "") ? word : "")))))
+      return `deploys or changes a running system (${program} ${said.split(" ").slice(0, /^(rollout|secrets|functions|db|pages)$/.test(plain[0]) ? 2 : 1).join(" ")})`;
+    const url = words.join(" ");
+    if (/^(sendmail|msmtp|ssmtp|swaks)$/.test(program) && !words.some(word => /^(-b[pvi]|-q\S*|--(serverinfo|configure))$/.test(word))) return `${MAILS} (${program})`;
+    if ((/^(mail|mailx|mutt|neomutt)$/.test(program) && words.some(word => word === "-s" || (!word.startsWith("-") && /^[^\s@/]+@[^\s@/]+$/.test(word)))) || program === "send-mailmessage") return `${MAILS} (${program})`;
+    if (program === "aws" && /^(ses|sesv2) send-\S*email/.test(said)) return `${MAILS} (aws ${plain[0]})`;
+    if (program === "himalaya" && /\b(send|reply|forward)\b/.test(said)) return `${MAILS} (himalaya)`;
+    if (program === "curl" && /\bsmtps?:\/\//i.test(url)) return `${MAILS} (curl)`;
+    if (sendsHttp(program, words)) { if (MAIL_ENDPOINT.test(url)) return `${MAILS} (${program})`; if (MONEY_ENDPOINT.test(url)) return `${PAYS} (${program})`; }
+    if (program === "stripe" && STRIPE_MONEY.test(plainWords(words, /^(-d|-e|--(data|expand|api-key|project-name|stripe-account|idempotency))$/).join(" "))) return `${PAYS} (stripe)`;
+    if ((/^(solana|spl-token)$/.test(program) && plain[0] === "transfer") || (program === "cast" && plain[0] === "send")) return `${PAYS} (${program} ${plain[0]})`;
+  }
+  return null;
+}
+
+const TOOL_LOOKS = /^(get|list|search|read|fetch|find|view|describe|show|count|lookup|retrieve|query|check|status|download|validate|verify|preview|estimate|quote|calculate|draft|compose|summari[sz]e|analy[sz]e|watch|wait|help|is|has|can)$/;
+const MAIL_WORD = /^(e?mails?|gmail|mailgun|sendgrid|resend|postmark|outlook|ses|smtp|mailchimp|agentmail|newsletter|imap)$/;
+const PAY_SERVER = /^(stripe|paypal|braintree|square|adyen|wise|coinbase|mollie|razorpay|klarna|revolut|mercury|venmo|wallet|payments?|billing)$/;
+const MONEY = /^(money|funds|usdc?|usdt|eur|eth|sol|btc|crypto|cash|balance|tokens?|coins?|payments?)$/;
+const DOES = /^(create|make|send|submit|execute|confirm|capture|process|initiate|issue|approve|place|cancel|complete|finalize|pay|trigger|start|update|void|reverse)$/;
+const BROWSER = /browser|playwright|puppeteer|chrome|computer|selenium|stagehand|webdriver/i;
+const BROWSER_ACTS = /^(click|tap|submit|fill|type|act|press|select|evaluate|execute|run|form|doubleclick|dblclick|double)$/;
+const PURCHASE = /\b(check ?out|buy( it)? now|buy|purchase|place (your |the |my |an )?order|pay|confirm (and pay|(your |the )?(order|purchase|payment))|complete (your |the )?(order|payment|purchase)|submit (your |the )?(order|payment)|subscribe( now)?|start (my |your )?(subscription|membership)|card ?number|cvv|cvc)\b/;
+const spaced = value => String(value).replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+function toolExternal(tool, args) {
+  const pieces = String(tool ?? "").split(/__|:/); const own = spaced(pieces.length > 1 ? pieces.slice(isMcpTool(tool) ? 2 : 1).join(" ") || pieces[pieces.length - 1] : pieces[0]).split(" "); const server = spaced(pieces.length > 1 ? pieces.slice(isMcpTool(tool) ? 1 : 0, isMcpTool(tool) ? 2 : 1).join(" ") : "").split(" ");
+  const has = pattern => own.some(word => pattern.test(word)); const around = pattern => has(pattern) || server.some(word => pattern.test(word));
+  const fields = fieldsOf(args).map(([key, value]) => [plainKey(key), value]);
+  if (BROWSER.test(`${server.join(" ")} ${own.join(" ")}`)) {
+    if (!has(BROWSER_ACTS)) return null;
+    // What is typed into a field is data; what the field or the button is called says what happens. A script has to click or submit something.
+    const typed = has(/^(fill|type|form)$/); const script = has(/^(evaluate|execute|run)$/);
+    const seen = fields.filter(([key, value]) => typeof value === "string" && !(typed && /^(text|value|content)$/.test(key))).map(([, value]) => value);
+    const hit = seen.filter(value => !script || !/[({;]/.test(value) || /\b(click|submit|requestSubmit)\b/i.test(value)).map(value => PURCHASE.exec(spaced(value))?.[0]).find(Boolean);
+    return hit ? `may buy or pay for something in the browser ("${hit}")` : null;
+  }
+  // Generic HTTP tools, by the address and the method.
+  const url = fields.filter(([key, value]) => /^(\w*url|endpoint|uri|path)$/.test(key) && typeof value === "string").map(([, value]) => (/^\/v\d\//.test(value) && server.includes("stripe") ? `api.stripe.com${value}` : value)).join(" ");
+  const method = String(fields.find(([key]) => key === "method" || key === "httpmethod")?.[1] ?? (has(/^(post|put|patch)$/) ? "POST" : ""));
+  if (/^(post|put|patch)$/i.test(method)) { if (MAIL_ENDPOINT.test(url)) return MAILS; if (MONEY_ENDPOINT.test(url)) return PAYS; }
+  if ((TOOL_LOOKS.test(own[0]) && !own.includes("and")) || /^(cancel|unsend|delete|test)$/.test(own[0]) && !around(PAY_SERVER) && !has(/^(subscriptions?|payments?|orders?)$/)) return null;
+  // A draft is only written, not sent (create_draft, draft_reply); create_and_send_draft and send_draft do send.
+  const drafts = own.includes("draft") && !own.includes("and") && !/^(send|resend)$/.test(own[0] ?? "");
+  const sends = has(/^(send|reply|forward|resend)$/) && !drafts;
+  if (sends && (around(MAIL_WORD) || (own.includes("send") && fields.some(([key]) => /^(to|email|emails|toemail|emailaddress|recipients?|cc|bcc)$/.test(key))))) { if (!has(MONEY)) return `${MAILS} or a message (${own.join("_")})`; }
+  if (around(/^(git|github|gitlab|gitea|bitbucket)$/) || own.join("_") === "merge_pull_request") {
+    if (/^(git )?push\b/.test(own.join(" "))) return `pushes to a remote (${own.join("_")})`;
+    if (/^(accept )?merge (pull|pr|mr|merge)\b/.test(own.join(" "))) return `merges a pull request (${own.join("_")})`;
+  }
+  if (own[0] === "deploy" || /^(create|trigger|promote) deployment\b/.test(own.join(" "))) return `deploys or changes a running system (${own.join("_")})`;
+  if (/^publish (package|npm|release)\b/.test(own.join(" "))) return `publishes a package (${own.join("_")})`;
+  const name = own.join(" "); const amount = fields.some(([key]) => /^(amount|amountusd|price|total|currency)\w*$/.test(key)); const files = around(/^(git|github|gitlab|gitea|bitbucket|files?|filesystem|repo|repository|branch|issue|svn|ownership|domain)$/) || fields.some(([key]) => /^(branch|ref|commit|path)$/.test(key));
+  const pays = has(/^(pay|purchase|buy|withdraw|payout|refund)$/) || (own.includes("checkout") && !files) || (has(/^wire$/) && (own.length === 1 || has(/^(transfer|money|funds)$/)))
+    || (has(/^(transfer|send|swap|tip|donate)$/) && !files && (has(MONEY) || ((amount || around(PAY_SERVER)) && has(/^(transfer|swap|tip|donate)$/))))
+    || (has(DOES) && has(/^(payments?|payouts?|refunds?|charges?|transfers?|subscriptions?|orders?|purchases?|withdrawals?|paymentintent|intent)$/) && !files && !has(/^(link|links|method|methods|page|note|notes|comment|email)$/))
+    || (own[0] === "charge" && (amount || around(PAY_SERVER) || has(/^(customer|card|user|account)$/))) || (has(/^(pay|finalize|send)$/) && has(/^invoices?$/));
+  return pays ? `${PAYS} (${own.join("_")})` : null;
+}
+
+/** The action outside this machine that a call takes, as the rest of a sentence that starts with "This call" ("pushes commits to a remote"), or
+ *  null. `branchOf(folder)` gives the current branch, for git merge. @param {{ tool?: string, args?: unknown }} call
+ *  @param {{ branchOf?: (folder: string | null) => string | null }} [options] @returns {string | null} */
+export function externalAction({ tool = "", args } = {}, options = {}) {
+  const command = isMcpTool(tool) ? null : shellCommand(tool, args); if (command !== null) return shellExternal(command, options);
+  if (!isMcpTool(tool) && (FILE_WRITE_TOOL.test(String(tool)) || /^(Read|Glob|Grep|WebFetch|WebSearch|Task|Agent|Skill|TodoWrite|SendMessage)$/.test(String(tool)))) return null;
+  const lines = isMcpTool(tool) ? mcpFields(tool, args).commands : [];
+  for (const { line } of lines) { const found = shellExternal(line, options); if (found) return found; }
+  return toolExternal(tool, args);
+}
+/** confirm_external_actions: "ask", "warn", "observe" or null when it is off. true and a section without a mode ask; mode: enforce asks too.
+ *  @param {unknown} value @returns {"ask" | "warn" | "observe" | null} */
+export function confirmMode(value) {
+  if (value === true) return "ask";
+  if (value === null || typeof value !== "object" || value.enabled === false) return null;
+  return value.mode === "warn" || value.mode === "observe" ? value.mode : "ask";
+}
+
+// ---------- test runs ----------
+const TEST_PROGRAM = /^(pytest|py\.test|vitest|jest|mocha|ava|tap|rspec|phpunit|pest|tox|nox|ctest|unittest|nose2|nextest)$/;
+/** Does a command line run a test suite? @param {string} command */
+export function runsTests(command) {
+  return wholePipelines(heredocs(String(command)).rest).flat().some(part => {
+    const { program, words } = launched(part); const plain = plainWords(words, TOOL_VALUE); const said = plain.join(" ");
+    if (words.some(word => /^--(help|version|collect-only|listTests)$/.test(word))) return false;
+    if (/^(npm|pnpm|yarn|bun)$/.test(program)) return /^(t|tst|(run(-script)? )?test\S*)(\s|$)/.test(said);
+    return TEST_PROGRAM.test(program) || (/^(cargo|go|dotnet|deno|swift|make|playwright|cypress|zig)$/.test(program) && /^(test|nextest|run)\b/.test(said) && !/^(cargo|go|dotnet|deno|swift|zig) run/.test(`${program} ${said}`))
+      || (program === "node" && words.some(word => /^--test(=|$)/.test(word))) || (/^(mvn|mvnw|gradle|gradlew)$/.test(program) && plain.some(word => /^(:?\S*:)?(test|verify|check)$/.test(word)))
+      || (/^(php|py(thon[\d.]*)?)$/.test(program) && (/^(artisan|\S*manage\.py) test\b/.test(said) || TEST_PROGRAM.test(baseName(plain[0] ?? "")))) || (/^(rails|rake)$/.test(program) && /^(test|spec)\b/.test(said));
+  });
+}
+
+// ---------- scripts a command starts ----------
+const SCRIPT_RUNNER = /^((ba|z|da|k)?sh|source|\.|node|deno|bun|tsx|ts-node|py(thon[\d.]*)?|pwsh|powershell|ruby|perl|php|call)$/;
+const SHELL_WITH_FLAGS = /^(ba|z|da|k)?sh$/;
+const SCRIPT_NAME = /\.(sh|bash|zsh|ps1|psm1|py|[cm]?[jt]s|rb|pl|php|cmd|bat)$/i;
+const RUNNER_VALUE = /^(-r|-W|-X|--(require|import|loader|experimental-loader|env-file|conditions)|-(ExecutionPolicy|ep|ex|Version|WindowStyle|OutputFormat|InputFormat|ConfigurationName))$/i;
+/** The script files a command line starts, with the folder it is in by then: bash ./x.sh, node x.mjs, pwsh -File x.ps1, ./x.sh.
+ *  @param {string} command @returns {{ path: string, folder: string[] }[]} `folder`: the cd steps before it */
+export function startedScripts(command) {
+  const out = []; const folder = [];
+  for (const part of wholePipelines(heredocs(String(command)).rest).flat()) {
+    const { program, words, text } = part; const own = ownWords(words);
+    if (/^(cd|pushd|set-location|sl|push-location)$/.test(program)) { const to = own.find(word => !word.startsWith("-")); if (to) folder.push(to); continue; }
+    if (SCRIPT_RUNNER.test(program)) {
+      // A syntax check starts nothing; a test runner starts tests, which clean up after themselves.
+      if (own.some(word => /^(--check|--syntax-check|--test(=.*)?)$/.test(word)) || (/sh$/.test(program) && own[0] === "-n") || inlineCode(part) !== null) continue;
+      // In sh -e means "stop at the first error" and -o takes a value; in node, perl and PowerShell -e is code.
+      const sh = SHELL_WITH_FLAGS.test(program); const code = sh ? /^-\w*c$/ : /^-(m|\w*c|command|e|en\w*)$/i; const takesValue = word => (sh ? /^[-+]\w*o$/.test(word) : RUNNER_VALUE.test(word));
+      let at = 0; while (at < own.length && (own[at].startsWith("-") || (sh && own[at].startsWith("+")) || (/^(deno|bun)$/.test(program) && own[at] === "run"))) { if (code.test(own[at]) && !takesValue(own[at])) { at = own.length; break; } at += takesValue(own[at]) ? 2 : 1; }
+      if (own[at] && (SCRIPT_NAME.test(own[at]) || !/^(node|deno|bun|php)$/.test(program))) out.push({ path: own[at], folder: [...folder] });
+      continue;
+    }
+    // find . -exec bash x.sh {} ;: the words after -exec are a command line of their own.
+    if (program === "find") {
+      const at = own.findIndex(word => /^-(exec|execdir|ok|okdir)$/.test(word)); if (at < 0) continue;
+      const inner = []; for (const word of own.slice(at + 1)) { if (/^[\\;+;]+$/.test(word)) break; inner.push(word === "{}" ? "x" : word); }
+      out.push(...startedScripts(inner.join(" ")).map(item => ({ ...item, folder: [...folder] }))); continue;
+    }
+    // The program itself, as it is written: ./x.sh, .\x.ps1, scripts/clean.
+    const at = text.indexOf(program) >= 0 ? text : ""; const word = shellTokens(at.replace(/^[\s{}()&!]+/, "")).find(item => baseName(item).toLowerCase().replace(/\.(exe|cmd|bat)$/, "") === program);
+    if (word && (/[\\/]/.test(word) || SCRIPT_NAME.test(word)) && !/^\/(usr\/)?(local\/)?s?bin\//.test(word)) out.push({ path: word, folder: [...folder] });
+  }
+  return out;
+}
+/** The inline programs of a command line (python -c, node -e...). @param {string} command @returns {{ program: string, code: string }[]} */
+export const inlinePrograms = command => wholePipelines(heredocs(String(command)).rest).flat().flatMap(part => {
+  const code = inlineCode(part); if (code !== null) return [{ program: part.program, code }];
+  if (!/^((ba|z|da|k)?sh|pwsh|powershell|cmd)$/.test(part.program)) return [];
+  const outer = shellSubstitutions(part.text).map(inner => inner.trim()); return nestedCommands(part.text).filter(inner => !outer.includes(inner)).map(inner => ({ program: part.program, code: inner }));
+});
+
+const WIPES = [
+  [/\brm\s+(?:-[\w-]+\s+)*(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b[^\n;&|]*/, "rm -r"], [/\b(?:Remove-Item|ri)\b[^\n;|]*\s-Recurse\b[^\n;|]*/i, "Remove-Item -Recurse"], [/\b(?:rd|rmdir|del)\s+(?:\/[a-z]\s+)*\/s\b[^\n&|]*/i, "rd /s"],
+  [/\bshutil\s*\.\s*rmtree\s*\([^\n]*|(?<![.\w])rmtree\s*\([^\n]*/, "shutil.rmtree"], [/\b(?:rm|rmSync|rmdir|rmdirSync)\s*\([^;]{0,400}?\brecursive["']?\s*:\s*(?:true|1|!0)/, "fs.rm with recursive"],
+  [/\brimraf(?:\.sync|Sync)?\s*\([^\n]*|\b(?:fse|fsExtra|fs)\.(?:remove|removeSync|emptyDir|emptyDirSync)\s*\([^\n]*|(?<=require\(\s*["']fs-extra(?:\/promises)?["']\s*\))\.(?:remove|removeSync|emptyDir|emptyDirSync)\s*\([^\n]*/, "rimraf"], [/\bFileUtils\.(?:rm_rf?|rm_r|remove_dir|remove_entry\w*)\b[^\n]*/, "FileUtils.rm_rf"],
+  [/\bfind\b[^\n;|]*\s-delete\b|\bfind\b[^\n|]*\s-exec(?:dir)?\s+(?:\/bin\/)?rm\b/, "find -delete"], [/\bDirectory\]::Delete\s*\([^\n]*,/i, "Directory.Delete"], [/\bxargs\b[^\n;|]*\s(?:\/bin\/)?rm\b[^\n;|]*/, "xargs rm"],
+  [/\brsync\b[^\n;|]*\s--(?:del\b|delete|remove-source-files)[^\n;|]*/, "rsync --delete"], [/\brobocopy\b[^\n]*\s\/(?:mir|purge)\b/i, "robocopy /MIR"], [/\brclone\s+(?:sync|purge)\b[^\n;|]*/, "rclone sync"], [/\baws\s+s3\s+(?:sync\b[^\n;|]*\s--delete\b|rm\b[^\n;|]*\s--recursive\b|rb\b)/, "aws s3 --delete"], [/\bgsutil\b[^\n;|]*\srsync\b[^\n;|]*\s-[a-zA-Z]*d\b/, "gsutil rsync -d"],
+  [/\bDROP\s+(?:TABLE|DATABASE|SCHEMA)\s+(?:IF\s+EXISTS\s+)?["'`\w$[{]/i, "DROP TABLE"], [/\bTRUNCATE\s+TABLE\s+["'`\w$[{]|\bTRUNCATE\s+["`\w]+\s*(?:;|["'`)]|$)/im, "TRUNCATE"], [/\bDELETE\s+FROM\s+["`\w.]+\s*(?:;|["'`)]|$)/im, "DELETE without WHERE"], [/\bdropDatabase\s*\(|\.deleteMany\s*\(\s*(?:\{\s*\}\s*)?\)/, "dropDatabase"],
+  [/\bgit\s+(?:-C\s+\S+\s+)?(?:clean\s+-[a-zA-Z]*f|reset\s+--hard|worktree\s+remove\s[^\n;|]*(?:-f\b|--force))/, "git clean -f or reset --hard"], [/\bmkfs(?:\.\w+)?\s|\bdd\s+[^\n]*\bof=\/dev\//, "a disk write"],
+];
+const REBUILT_FOLDER = /(^|[\\/])(dist|build|out|coverage|node_modules|\.next|\.turbo|\.cache|\.parcel-cache|__pycache__|\.pytest_cache|target|tmp|temp|\.tmp)([\\/]|$)/i;
+/** What a script deletes: a name such as "rm -r", or null. `rebuilt`: every delete names a folder that a build makes again (dist, coverage...).
+ *  Fixed patterns over the text without comments; a delete put together at run time, or in a library, is not seen.
+ *  @param {string} source @param {{ hash?: boolean }} [options] `hash`: # starts a comment @returns {{ found: string[], rebuilt: boolean } | null} */
+export function scriptDeletes(source, { hash = true } = {}) {
+  const text = hash ? String(source).replace(/(^|\s)#(?!!).*$/gm, "$1").replace(/<#[\s\S]*?#>/g, "") : String(source).replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|[\s;{}),])\/\/.*$/gm, "$1");
+  const found = []; let rebuilt = true;
+  for (const [pattern, name] of WIPES) for (const [hit] of text.matchAll(new RegExp(pattern.source, `${pattern.flags}g`))) {
+    if (!found.includes(name)) found.push(name);
+    const names = hit.replace(/\brecursive\b[\s\S]*$/, "").replace(/^[\w.\]:-]+(\s*\()?/, "").split(/[\s"'`(),{}]+/).filter(word => /\w/.test(word) && !/^-/.test(word) && !/^(force|true|false|recursive:?|path|join|resolve|__dirname|root|import|meta|dirname|url|new|await|fs|process|cwd|&&)$|^(path|process|import)\./.test(word));
+    if (!names.length || /[$*]|\.\./.test(hit) || !names.every(word => REBUILT_FOLDER.test(word)) || !/rm|Remove-Item|rmtree|rimraf|rd/.test(name)) rebuilt = false;
+  }
+  return found.length ? { found, rebuilt } : null;
+}
+
 // Optional (all off when omitted, so the decision is unchanged): egress { denyAll, allowHosts } refuses calls to
 // hosts outside the list; blockBackgroundDaemons refuses commands that start unsupervised persistent processes; the
 // boundary rules above; anti_tamper (true or { allow }) puts changes to the agent's rules and the guard's files to a
-// person; allowed_roots refuses writes outside those folders; sql_guard (true or { mode: "enforce" }) refuses the destructive
+// person; confirm_external_actions does so for pushes, deployments, mails and payments; allowed_roots refuses writes outside those folders; sql_guard (true or { mode: "enforce" }) refuses the destructive
 // database calls that are a question otherwise; secret_guard (the same, or { allow: [paths] }) does so for a key written into a file. None of them weakens another rule: a listed command that is destructive still needs a human.
 /** @typedef {{ approval_isolation?: boolean | { policy_files?: string[] }, spend_vault?: { max_per_call_usd?: number, max_total_usd?: number, spent_usd?: number },
  *   action_ttl?: boolean | { now_ms?: number, max_age_ms?: number }, allowed_commands?: string[], allowed_commands_mode?: "ask" | "deny",
  *   write_boundary?: boolean | { enabled?: boolean, allow_test_runners?: string[], writable_scratch_dirs?: string[], source_paths?: string[] },
  *   per_call_cap_usd?: number, action_ttl_sec?: number, anti_tamper?: boolean | { allow?: string[] }, allowed_roots?: string[], sql_guard?: boolean | { mode?: string },
- *   secret_guard?: boolean | { mode?: string, allow?: string[] } }} BoundaryOptions */
+ *   secret_guard?: boolean | { mode?: string, allow?: string[] }, confirm_external_actions?: boolean | { mode?: string } }} BoundaryOptions */
 /** @param {{ tool?: string, args?: unknown, network?: boolean, egress?: { denyAll?: boolean, allowHosts?: string[] }, blockBackgroundDaemons?: boolean } & BoundaryOptions} [call] */
 export function classifyCall(call = {}) {
   const { tool = "", args } = call; const verdict = classifyPlain(call);
@@ -2115,8 +2509,8 @@ export function classifyCall(call = {}) {
   const lines = command !== null ? [command] : isMcpTool(tool) ? mcpFields(tool, args).commands.map(item => item.line) : [];
   let asked = verdict.decision === "ask" ? verdict : null; let hidden = null;
   // A cap, an expiry date, a write rule or a list of exact commands is about the call as it was made, so those stay with it.
-  const { egress, blockBackgroundDaemons, sql_guard, sqlGuard, secret_guard, secretGuard, anti_tamper, antiTamper, approval_isolation, approvalIsolation, allowed_roots, allowedRoots } = call;
-  const rules = { egress, blockBackgroundDaemons, sql_guard, sqlGuard, secret_guard, secretGuard, anti_tamper, antiTamper, approval_isolation, approvalIsolation, allowed_roots, allowedRoots };
+  const { egress, blockBackgroundDaemons, sql_guard, sqlGuard, secret_guard, secretGuard, anti_tamper, antiTamper, approval_isolation, approvalIsolation, allowed_roots, allowedRoots, confirm_external_actions, confirmExternalActions } = call;
+  const rules = { egress, blockBackgroundDaemons, sql_guard, sqlGuard, secret_guard, secretGuard, anti_tamper, antiTamper, approval_isolation, approvalIsolation, allowed_roots, allowedRoots, confirm_external_actions, confirmExternalActions };
   for (const line of lines) {
     const read = allReadings(line); hidden ??= read.hidden;
     for (const { command: inner } of read.commands) { const found = classifyPlain({ tool: "Bash", args: { command: inner }, ...rules }); if (found.decision === "deny") return found; if (found.decision === "ask") asked ??= found; }
@@ -2170,7 +2564,7 @@ function classifyPlain({ tool = "", args, network, egress, blockBackgroundDaemon
   if (outside) return { decision: "deny", rule: "scope_drift", reason: `This writes ${outside}, outside the folders this task may change. Stay inside them, or ask the user.` };
   if ((mcp ? lines : [shellCommand(tool, args)].filter(Boolean)).some(unresolvedDelete)) return { decision: "deny", rule: "unresolved_delete", reason: UNRESOLVED };
   const mutation = databaseMutation({ tool, args });
-  if (mutation && refusesSql(option(options, "sql_guard"))) return { decision: "deny", rule: mutation.rule, reason: `This ${mutation.what}. The policy refuses that (sql_guard). Do not run it; tell the user instead.` };
+  if (mutation && mutation.rule !== "sql_production" && refusesSql(option(options, "sql_guard"))) return { decision: "deny", rule: mutation.rule, reason: `This ${mutation.what}. The policy refuses that (sql_guard). Do not run it; tell the user instead.` };
   const guardKeys = option(options, "secret_guard");
   const written = secretWrite({ tool, args }, { allow: listOfText(guardKeys?.allow) });
   const intoFile = written && `This writes ${written.what} into ${written.path}. Keep it in .env or a secret store and read it from there.`;
@@ -2190,6 +2584,10 @@ function classifyPlain({ tool = "", args, network, egress, blockBackgroundDaemon
   if (SECRET_ACCESS.test(opened) || shell.some(opensSecret))
     return { decision: "ask", rule: "secret_access",
       reason: "This opens a credential file (.env, SSH key, cloud credentials). A human must approve it; agents should not read secrets they were not given." };
+  const mirrored = shell.map(mirrorIn).find(Boolean);
+  if (mirrored) return { decision: "ask", rule: "mirror_delete", reason: `This ${mirrored}. A human must approve it before it runs.` };
+  const external = confirmMode(option(options, "confirm_external_actions")) === "ask" ? externalAction({ tool, args }) : null;
+  if (external) return { decision: "ask", rule: "external_action", reason: `This ${external}. A human must approve it before it runs.` };
   if (unlisted) return { decision: "ask", rule: "allowed_commands", reason: `${NOT_LISTED} A human must approve it before it runs.` };
   return { decision: "allow", rule: null, reason: "No guard rule matched. Your own permissions still apply." };
 }
@@ -2283,6 +2681,7 @@ export function createGuard(options = {}) {
   const rules = boundaryRules(options); // approval_isolation, spend_vault, action_ttl, write_boundary, allowed_commands; null when off
   const noMutations = refusesSql(option(options, "sql_guard")); // destructive database calls: refused, or put to approve()
   const keyRule = option(options, "secret_guard"); // off here unless it enforces: a key written into a file is refused
+  const confirms = confirmMode(option(options, "confirm_external_actions")) === "ask"; // pushes, deployments, mails and payments go to approve()
   const redactor = redactorFor(option(options, "secret_redaction")); // "hmac": tags with a salt of this guard's own
   let spent = 0; let seq = 0; let prev = "genesis";
   const failures = new Map();
@@ -2331,7 +2730,7 @@ export function createGuard(options = {}) {
     const overCap = vaultRefusal(amount, rules.vault);
     if (overCap) refuse(name, body, "spend_vault_exceeded", `${name}: ${overCap}`);
     const mutation = noMutations || options.destructivePatterns === undefined ? databaseMutation(call) : null;
-    if (mutation && noMutations) refuse(name, body, "sql_blocked", `${name}: this ${mutation.what}; refused by sql_guard.`);
+    if (mutation && noMutations && mutation.rule !== "sql_production") refuse(name, body, "sql_blocked", `${name}: this ${mutation.what}; refused by sql_guard.`);
     const around = shellWriteBreach(call, rules.writes);
     if (around) refuse(name, body, "shell_write_boundary", `${name}: ${around}`);
     const unlisted = rules.commands !== null && commandNotListed(call, rules.commands.list);
@@ -2349,7 +2748,7 @@ export function createGuard(options = {}) {
       refuse(name, body, "budget_exceeded", `${name}: would spend $${(spent + cost).toFixed(2)} of a $${budget.toFixed(2)} budget.`);
     // Reserved before the call runs, so parallel calls cannot pass the cap together. A failed call stays counted: it may have gone through.
     if (rules.vault && amount !== null) rules.vault.spent += amount;
-    return { key, cost, amount, unlisted, risky: unlisted || meta.destructive === true || mutation !== null || (inside !== null && (inside.rule !== "secret_access" || askBeforeSecretAccess)) || destructive.some(pattern => pattern.test(raw)) || (askBeforeSecretAccess && SECRET_ACCESS.test(raw)) };
+    return { key, cost, amount, unlisted, risky: unlisted || meta.destructive === true || mutation !== null || (confirms && externalAction(call) !== null) || (inside !== null && (inside.rule !== "secret_access" || askBeforeSecretAccess)) || destructive.some(pattern => pattern.test(raw)) || (askBeforeSecretAccess && SECRET_ACCESS.test(raw)) };
   }
 
   return {

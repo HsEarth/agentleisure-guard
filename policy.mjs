@@ -3,7 +3,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, resolve, sep } from "node:path";
-import { DEFAULT_SCRATCH_DIRS, DEFAULT_TEST_RUNNERS, REDACTIONS, boundaryRules, scanText, shellWriteBreach, spendAmount, staleAction, vaultRefusal } from "./agent-guard.mjs";
+import { DEFAULT_SCRATCH_DIRS, DEFAULT_TEST_RUNNERS, REDACTIONS, boundaryRules, externalAction, scanText, shellWriteBreach, spendAmount, staleAction, vaultRefusal } from "./agent-guard.mjs";
 
 export const POLICY_FILE = "agentleisure.policy.json";
 
@@ -14,6 +14,7 @@ export const POLICY_TEMPLATE = {
   ask_tools: [],
   protected_paths: ["./.git", "./.github/workflows", "~/.ssh", "~/.aws"],
   allowed_hosts: [],
+  confirm_external_actions: true,
   loop_limit: 10,
   remember_approval_minutes: 0,
 };
@@ -29,7 +30,7 @@ const LIST_FIELDS = ["deny_tools", "ask_tools", "allow_tools", "protected_paths"
 const LIMIT_FIELDS = ["per_call_cap_usd", "perCallCapUsd", "action_ttl_sec", "actionTtlSec"];
 const WRITE_FIELDS = ["write_boundary", "writeBoundary"];
 const WRITE_KEYS = { enabled: "boolean", allow_test_runners: "list", allowTestRunners: "list", writable_scratch_dirs: "list", writableScratchDirs: "list", source_paths: "list", sourcePaths: "list" };
-const KNOWN = new Set(["$comment", "observe", "loop_limit", "remember_approval_minutes", "secret_redaction", ...LIST_FIELDS, ...LIMIT_FIELDS, ...WRITE_FIELDS]);
+const KNOWN = new Set(["$comment", "observe", "confirm_external_actions", "loop_limit", "remember_approval_minutes", "secret_redaction", ...LIST_FIELDS, ...LIMIT_FIELDS, ...WRITE_FIELDS]);
 const isTextList = value => Array.isArray(value) && value.every(item => typeof item === "string" && item.trim());
 
 // Validate a parsed policy. Returns { policy, errors }; unknown fields are errors so typos do not silently weaken rules.
@@ -41,7 +42,7 @@ export function validatePolicy(raw) {
     if (raw[field] === undefined) continue;
     if (!Array.isArray(raw[field]) || raw[field].some(item => typeof item !== "string" || !item.trim())) errors.push(`"${field}" must be a list of non-empty strings`);
   }
-  if (raw.observe !== undefined && typeof raw.observe !== "boolean") errors.push(`"observe" must be true or false`);
+  for (const field of ["observe", "confirm_external_actions"]) if (raw[field] !== undefined && typeof raw[field] !== "boolean") errors.push(`"${field}" must be true or false`);
   for (const field of ["loop_limit", "remember_approval_minutes"])
     if (raw[field] !== undefined && (!Number.isInteger(raw[field]) || raw[field] < 0 || raw[field] > 1440)) errors.push(`"${field}" must be a whole number from 0 to 1440`);
   if (raw.secret_redaction !== undefined && !REDACTIONS.includes(raw.secret_redaction)) errors.push(`"secret_redaction" must be ${REDACTIONS.map(style => `"${style}"`).join(" or ")}`);
@@ -123,6 +124,8 @@ export function evaluatePolicy(policy, { tool, args, changesFiles = false, outbo
     const outside = hostsIn(args).filter(host => !hostAllowed(host, policy.allowed_hosts));
     if (outside.length) return { decision: "ask", rule: "egress_not_allowed", reason: `This call sends data to ${outside.join(", ")}, which is not on the project's list of allowed hosts. A human must approve it.` };
   }
+  const external = policy.confirm_external_actions === true ? externalAction({ tool, args }) : null;
+  if (external) return { decision: "ask", rule: "external_action", reason: `This ${external}. A human must approve it.` };
   if (matchesAny(tool, policy.ask_tools)) return { decision: "ask", rule: "policy_ask_tool", reason: `The project policy requires a human to approve every "${tool}" call.` };
   return null;
 }
@@ -139,6 +142,7 @@ export function describeRules(policy, { approver = false, observe = false } = {}
   if (policy?.deny_tools?.length) lines.push(`- Forbidden tools: ${policy.deny_tools.join(", ")}.`);
   if (policy?.allow_tools?.length) lines.push(`- Only these tools may be used: ${policy.allow_tools.join(", ")}.`);
   if (policy?.ask_tools?.length) lines.push(`- Every call of these tools needs a human: ${policy.ask_tools.join(", ")}.`);
+  if (policy?.confirm_external_actions) lines.push("- Pushes, merges into main, published packages, deployments, mails, payments and purchases need a human.");
   if (policy?.protected_paths?.length) lines.push(`- Changing files under these paths needs a human: ${policy.protected_paths.join(", ")}.`);
   if (policy?.allowed_hosts?.length) lines.push(`- Data may only be sent to: ${policy.allowed_hosts.join(", ")}. Anything else needs a human.`);
   const rules = boundaryRules(policy ?? {});

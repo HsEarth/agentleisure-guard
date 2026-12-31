@@ -59,15 +59,41 @@ export type BoundaryOptions = {
    *  `allow` lists files and folders that may hold one. Sending secrets is refused with or without this option. createGuard checks
    *  written files only when this enforces (GuardError code "secret_in_file"). */
   secret_guard?: boolean | { mode?: "observe" | "warn" | "enforce" | null; allow?: string[] };
+  /** Put pushes, merges into main, published packages, deployments, ssh, mails, payments and browser purchases to a person (rule
+   *  "external_action"). Off when omitted. true, or a section whose mode is not warn or observe. */
+  confirm_external_actions?: boolean | { mode?: "observe" | "warn" | "enforce" | null };
+  confirmExternalActions?: boolean | { mode?: "observe" | "warn" | "enforce" | null };
 };
 export type DatabaseRule = "sql_drop" | "sql_truncate" | "sql_delete_all" | "sql_update_all" | "sql_alter_drop" | "sql_grant_all" | "sql_copy_program"
-  | "cypher_delete_all" | "mongo_drop" | "mongo_delete_all";
+  | "cypher_delete_all" | "mongo_drop" | "mongo_delete_all" | "sql_production";
 /** What each database rule says about a call, for a sentence that starts with "This call". */
 export const DATABASE_RULES: Readonly<Record<DatabaseRule, string>>;
 /** The destructive database operation a call asks for, or null: DROP, TRUNCATE, DELETE or UPDATE of every row, ALTER TABLE ... DROP,
  *  GRANT ALL, COPY ... PROGRAM and the Cypher and MongoDB equivalents. Reads query fields (query, sql, statement, cypher, filter...)
- *  and what shell commands give to psql, mysql, sqlite3, mongosh and similar. SQL built at run time is not seen. */
-export function databaseMutation(call: { tool?: string; args?: unknown }): { rule: DatabaseRule; what: string } | null;
+ *  and what shell commands give to psql, mysql, sqlite3, mongosh and similar. A change in a database that looks like production is
+ *  sql_production. `lookup(name)` gives the value of an environment variable and `readFile(path)` the text of a .sql file; without them
+ *  only names count. SQL built at run time is not seen. */
+export function databaseMutation(call: { tool?: string; args?: unknown }, options?: { lookup?: (name: string) => string | undefined; readFile?: (path: string) => string | null }): { rule: DatabaseRule; what: string } | null;
+/** The action outside this machine that a call takes ("pushes commits to a remote (git push)"), or null: pushes, merges into main, published
+ *  packages, deployments, ssh, mails, payments, purchases in a browser. `branchOf` gives the current branch, for git merge. */
+export function externalAction(call: { tool?: string; args?: unknown }, options?: { branchOf?: (folder: string | null) => string | null }): string | null;
+/** confirm_external_actions: "ask", "warn", "observe", or null when it is off. true and a section without a mode ask. */
+export function confirmMode(value: unknown): "ask" | "warn" | "observe" | null;
+/** What a mirroring command deletes (rsync --delete, robocopy /MIR...), with the indexes of the words that name where, or null. */
+export function mirrorDelete(program: string, words: string[]): { what: string; places: number[] } | null;
+/** What a mirroring command in this line deletes ("deletes everything in the destination that the source does not have (rsync --delete)"),
+ *  or null. A dry run deletes nothing. */
+export function mirrorIn(command: string): string | null;
+/** Does a command line run a test suite: npm test, pytest, cargo test, go test, node --test and similar. */
+export function runsTests(command: string): boolean;
+/** The script files a command line starts (bash ./x.sh, node x.mjs, pwsh -File x.ps1, ./x.sh, behind find -exec), each with the cd
+ *  steps before it. The hook reads the first 64 KB of each file. */
+export function startedScripts(command: string): { path: string; folder: string[] }[];
+/** The inline programs of a command line: python -c, node -e, bash -c and the like. */
+export function inlinePrograms(command: string): { program: string; code: string }[];
+/** What a script or inline code deletes, or null: { found: names such as "rm -r" or "shutil.rmtree", rebuilt }. `rebuilt`: every delete
+ *  names a folder a build makes again (dist, coverage...). Fixed patterns over the text without comments. `hash`: # starts a comment. */
+export function scriptDeletes(source: string, options?: { hash?: boolean }): { found: string[]; rebuilt: boolean } | null;
 /** The secret a call would send off the machine, or null: a key-shaped token or a credential file (.env, SSH key, cloud login) in a
  *  network, git or gh command, or a token in the arguments of a network or MCP tool. `what` names the kind and public prefix, never
  *  the value. `sure` is false for an MCP server that may be local. Documentation placeholders do not count. */
@@ -178,6 +204,36 @@ export function auditSarif(report: AuditReport): Record<string, unknown>;
 export function renderAuditMarkdown(report: AuditReport): string;
 /** Runs `agentleisure-guard audit` with these arguments. Exit codes: 0 done, 1 --strict found something critical or high or could not check a
  *  file, 2 wrong option or no such path. */
+export type VetFinding = { rule: string; name: string; severity: "critical" | "high" | "medium" | "low"; file: string; line: number; message: string; evidence: string; fix: string };
+export type VetUnit = { id: string; kind: "skill" | "plugin" | "mcp"; name: string; path: string; hash: string };
+export type VetPackage = { ecosystem: "npm" | "PyPI"; name: string; version: string; file: string };
+export type VetReport = { places: string[]; files: number; units: { kind: string; name: string; path: string; hash: string; state: "new" | "approved" | "changed" }[];
+  packages: { status: "checked" | "unavailable" | "nothing"; found: number; checked: number; without_version: number; why?: string } | null; counts: Record<VetFinding["severity"], number>; findings: VetFinding[]; skipped: { file: string; reason: string }[] };
+export const VET_RULES: Readonly<Record<string, { name: string; severity: VetFinding["severity"]; title: string; fix: string }>>;
+/** What looks wrong in the instructions and scripts of a skill, a plugin or an MCP server. Fixed patterns: no finding does not mean safe. */
+export function vetFiles(files: { path: string; text: string }[]): VetFinding[];
+/** What the simple commands of a line install ("installs an agent skill"), or null. */
+export function installCommand(segments: string[]): string | null;
+/** The skills, plugins and MCP servers at a path, each with the hash of its content. */
+export function unitsAt(path: string): VetUnit[];
+export function readVetted(file: string): Record<string, { kind: string; name: string; path: string; hash: string; approved: string }>;
+export function approveUnits(file: string, units: VetUnit[], now?: number): void;
+/** The approved ones that are different on disk now. */
+export function changedUnits(file: string, options?: { scope?: string[] | null }): (VetUnit & { approved: string })[];
+export function packagesAt(path: string, options?: { all?: boolean; home?: string | null }): { packages: VetPackage[]; loose: number };
+/** Asks osv.dev about package versions. Never throws: without an answer the status is "unavailable". */
+export function queryOsv(packages: VetPackage[], options?: { fetch?: typeof globalThis.fetch; timeoutMs?: number; url?: string }): Promise<{ status: "checked" | "unavailable" | "nothing"; checked: number; why?: string; hits: (VetPackage & { ids: string[] })[] }>;
+export function inspectSkills(options?: { cwd?: string; target?: string | null; env?: Record<string, string | undefined>; home?: string; osv?: boolean; allPackages?: boolean; fetch?: typeof globalThis.fetch; timeoutMs?: number }): Promise<{ report: VetReport; units: VetUnit[] }>;
+/** The command `agentleisure-guard vet`; resolves to its exit code. */
+export function runVet(argv?: string[], options?: { cwd?: string; env?: Record<string, string | undefined>; fetch?: typeof globalThis.fetch; timeoutMs?: number; now?: number; out?: (text: string) => unknown; err?: (text: string) => unknown }): Promise<0 | 1 | 2>;
+/** Does this tool start another agent (Task, Agent, spawn_agent)? */
+export function spawnsAgent(tool: unknown): boolean;
+/** The subagents section of a config, or null when no limit is set. */
+export function agentLimits(config: object): { concurrent: number | null; total: number | null; ask: boolean; mode: "enforce" | "warn" | "observe"; staleMs: number } | null;
+/** Counts the start of a subagent, or says why it goes past a limit. null: no start, no session or no limit. */
+export function startAgent(event: object, options: { config: object; now?: number }): { decision: "allow" | "ask" | "deny"; reason: string; warn?: boolean; claimed: string | null; active: number; total: number } | null;
+/** Counts an end: a PostToolUse, PostToolUseFailure or SubagentStop event. */
+export function endAgent(event: object): { active: number; total: number } | null;
 export function runAudit(argv?: string[], options?: { cwd?: string; out?: (text: string) => unknown; err?: (text: string) => unknown }): Promise<0 | 1 | 2>;
 
 export type ProofVerdict = "VERIFIED" | "NEEDS REVIEW" | "FAILED";

@@ -182,7 +182,7 @@ const ORDERS = [
 ];
 
 // Returns the places of the comments it reported, so that they are not reported twice.
-function hiddenText(text, add) {
+export function hiddenText(text, add) {
   const reported = [];
   const lines = text.split("\n"); let offset = 0;
   for (const line of lines) {

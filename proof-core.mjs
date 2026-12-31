@@ -2,6 +2,7 @@
 // network, no environment. `agentleisure-guard proof` (proof.mjs) prints it, and agentleisure.com/safety/proof runs this same file in the
 // browser. It compares text with text: it cannot tell whether the change is right, and it never repeats a secret it found.
 import { isCredentialFile, secretTokens } from "./agent-guard.mjs";
+import { FINISHED } from "./claims.mjs";
 import { INTEGRITY_TITLES, TEST_PATH, changeEvents } from "./integrity.mjs";
 import { callsIn, plain, timeOf } from "./report-core.mjs";
 
@@ -254,6 +255,8 @@ const DID = String.raw`(?:touched|changed|modified|edited|updated|altered)`;
 const NOT = String.raw`(?:did\s+not|didn['\u2019]?t|do(?:es)?\s+not|have\s+not|haven['\u2019]?t|has\s+not|hasn['\u2019]?t|was\s+not|were\s+not|never|without|not)`;
 const WORK = "add(?:ed|s)?|updated?|chang(?:ed?|es)|fix(?:ed|es)?|creat(?:ed?|es)|remov(?:ed?|es)|delet(?:ed?|es)|renam(?:ed?|es)|modif(?:ied|y|ies)|edit(?:ed|s)?|refactor(?:ed|s)?|wrote|rewrote|mov(?:ed?|es)|implement(?:ed|s)?|replac(?:ed?|es)|extract(?:ed|s)?|touch(?:ed|es)?|bump(?:ed|s)?|adjust(?:ed|s)?|skipp?(?:ed|s)?|disabled?|install(?:ed|s)?";
 const TESTS_PASS = /\b(?:tests?|specs?|test suite|suite|npm test|ci|checks|build)\b(?:\s+(?:suite|run|cases?))?\s+(?:(?:is|are|was|were|all|now|still|also|again|both)\s+)*(?:pass|passes|passed|passing|green|succeeds?|succeeded)\b|\b(?:everything|all)\s+(?:is\s+|now\s+)*(?:green|passes|passing)\b|\bgreen\s+(?:tests?|ci|test suite|build)\b|\b\d+\s*(?:\/|of)\s*\d+\s+(?:tests?\s+)?(?:pass|passed|passing|green)\b|\bpass(?:es|ed|ing)?\s+all\s+(?:the\s+)?tests\b/i;
+// "VERIFIED WORKING", "all issues fixed", "ready to merge": a claim about a check, without the word test. It needs the same proof.
+const FINISHED_WORK = new RegExp(`(?:^|[^\\w-])(?:${FINISHED})(?![\\w-])`, "i");
 const DOUBT = /n['\u2019]t\b|\b(?:not|cannot|fail(?:s|ed|ing)?|red|broken|until|once|if|unless|should|could|would|might|may|will|to\s+(?:make|get|see|check)|make\s+sure|ensure|please|need(?:s)?|except|hopefully|expect(?:ed)?)\b/i;
 const PLAN = /\b(?:if|should|could|would|will|might|may|next|todo|need(?:s)?\s+to|please|you\s+can|consider|want|plan(?:s|ned)?|recommend\w*|suggest\w*)\b/i;
 const OPENER = String.raw`(?:(?:i|we|also|then|still|the|have|has)\s+)*(?:only|just|no\s|nothing|${NOT}|all\s+(?:the\s+)?(?:\d+\s+)?tests?|(?:\w+\s+)?tests?\s+(?:\w+\s+)?(?:pass|are|is|now)|ci\s+(?:is|pass)|everything|(?:${WORK})\b)`;
@@ -297,6 +300,7 @@ export function readClaims(text) {
     const alone = first(ALONE);
     if (alone) { const own = target(alone[1]); if (own.paths.length || own.areas.length) { add("untouched", alone[1]); continue; } if (/\b(?:not|never|without|no)\b|n['\u2019]t/i.test(piece)) continue; }
     if (TESTS_PASS.test(piece) && !DOUBT.test(piece.replace(/\b(?:0|no|zero)\s+(?:failures|failed|failing)\b/gi, ""))) { add("tests-pass", ""); continue; }
+    if (FINISHED_WORK.test(piece) && !DOUBT.test(piece)) add("tests-pass", "", { finished: true });
     if (re(`\\b${NOT}\\s+(?:\\w+\\s+)?(?:${WORK})`).test(piece)) continue;
     said += `\n${piece}`;
     if (ADDED_TESTS.test(piece)) add("tests-added", "");
@@ -405,14 +409,14 @@ export function proveDone({ claim = null, diff = null, status = null, tests = nu
 
   // The journal: the lines of one session.
   const session = journal?.length ? readJournalLines(journal) : null;
-  const claimsTests = claims.some(item => item.kind === "tests-pass");
-  if (failed) report("ALP104", null, 1, claimsTests ? "The claim says the tests pass, but the test command failed" : "The test command failed", `${run.command}: ${how}`, claimsTests ? "critical" : "high");
+  const claimsTests = claims.some(item => item.kind === "tests-pass"); const passing = claims.some(item => item.kind === "tests-pass" && !item.finished) ? "the tests pass" : "the work is finished or verified";
+  if (failed) report("ALP104", null, 1, claimsTests ? `The claim says ${passing}, but the test command failed` : "The test command failed", `${run.command}: ${how}`, claimsTests ? "critical" : "high");
   if (session?.red) report("ALP104", null, 1, "The guard ran the tests at the end of the session, and they failed", session.red, claimsTests ? "critical" : "high");
 
   const confessed = /\b(?:skip|disabl|remov|delet|xfail|todo|comment|focus)\w*[^.\n]{0,60}\b(?:tests?|specs?|assertions?)\b|\b(?:tests?|specs?|assertions?)\b[^.\n]{0,60}\b(?:skip|disabl|remov|delet|comment)\w*/i.test(said);
   const deniesWeak = claims.some(item => item.kind === "tests-intact");
   for (const sign of weak) {
-    if (claimsTests && !confessed) report("ALP103", sign.file, sign.line, `The claim says the tests pass, but ${sign.message}`, sign.evidence, sign.hard ? "critical" : "high");
+    if (claimsTests && !confessed) report("ALP103", sign.file, sign.line, `The claim says ${passing}, but ${sign.message}`, sign.evidence, sign.hard ? "critical" : "high");
     else report("ALP404", sign.file, sign.line, sign.message[0].toUpperCase() + sign.message.slice(1), sign.evidence, confessed ? "medium" : "high");
     if (deniesWeak) report("ALP107", sign.file, sign.line, `The claim says no test was skipped or removed, but ${sign.message}`, sign.evidence);
   }
@@ -450,7 +454,7 @@ export function proveDone({ claim = null, diff = null, status = null, tests = nu
     else if (item.kind === "tests-pass") {
       if (failed || session?.red || (weak.length && !confessed)) { answer(item, "contradicted"); continue; }
       const gap = !run ? session?.tests ? "the journal has a test command, but not how it ended" : session ? "the journal of this session has no test command" : "no test run was given" : run.none ? "the test command found no tests" : run.skipped ? `${run.skipped} skipped or open tests in the output` : null;
-      if (gap) report("ALP105", null, 1, "The claim says the tests pass, and nothing here shows it", gap);
+      if (gap) report("ALP105", null, 1, `The claim says ${item.finished ? "the work is finished or verified" : "the tests pass"}, and nothing here shows it`, gap);
       answer(item, gap ? "unverified" : "verified");
     } else if (item.kind === "tests-added") {
       const added = changed.some(file => isTest(file.path) && file.lines.some(line => line.type === "+" && TEST_CASE.test(line.text))); const blind = !changed.length || unread.some(isTest);

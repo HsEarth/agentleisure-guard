@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.11.0
+
+**Changes you will notice after an update, without a new setting:** installing or changing agent skills, plugins and MCP servers is a question; copies that delete and scripts that delete are a question; changes in a database that looks like production are a question. `init` for Claude Code and Codex now also adds the check at the end of a turn. Existing setups keep their hooks until `init --agent claude --force` (or `codex`).
+
+- **Vetting of skills, plugins and MCP servers:** `npx skills add`, `claude mcp add`, `claude plugin install`, a clone into a skills folder or an edit of `.mcp.json` needs a person (`skill-install`). The new command `vet` reads instructions and scripts (rules VET101 to VET403), asks osv.dev about the versions of MCP and agent packages (`--offline` does not), and `--approve` remembers the content, so the hook asks when it changes (`skill-changed`). `audit --vet` puts both reports together. Settings: `skill_vetting`.
+- **Subagents:** `subagents.max_concurrent` and `max_total` limit how many an agent starts; `init` and the presets with a hook set 4 and 12. The tokens of Claude Code's subagents count for `max_session_usd` and `max_daily_usd`.
+- **Done means tested:** the `Stop` hook is on by default in `init` for Claude Code and Codex. It and `proof` know more ways to say done ("VERIFIED WORKING", "ALL ISSUES FIXED", "ready to merge"...), a question is no longer read as a claim, and you are told when code was changed and no test was run. The tests are run only when something is claimed.
+- **External actions:** with `confirm_external_actions` (in every preset but OpenClaw's) pushes, merges into `main`, published packages, deployments, `ssh`, mails and payments need a person.
+- **Deletion protection:** copies that delete (`rsync --delete`, `robocopy /MIR`, `rclone sync`...), deletes and `DROP TABLE` inside a script or inline code, and changes in databases that look like production (`sql-production`) are questions; the worst of them are refused.
+- **Undo:** the project is copied before a test run, because tests can delete files too.
+- `doctor` reports the end-of-turn check, the count of subagents and `skill_vetting`. The replay grader keeps its old rule for "claims green", so old and new results stay comparable.
+
 ## 0.10.1
 
 - **`test` on Windows:** the sandbox finds the shell that comes with Git (from where git is installed) and puts it on the agent's PATH, so agents that run `sh` or `bash` work when only `Git\cmd` is on PATH. It is Git's shell itself, not the launcher in `Git\bin`, which put the real `df.exe` before the fake one.

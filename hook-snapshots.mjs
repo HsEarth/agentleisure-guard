@@ -4,7 +4,8 @@
 // so a project keeps its own history and a busy one does not push out another. AGENTLEISURE_SNAPSHOTS=<folder> moves them, =off turns them off.
 // At most HOOK_LIMITS.keep snapshots and HOOK_LIMITS.maxTotalBytes for one project: the oldest go first.
 //
-// Three kinds. "call": the files one call was about to change. "session-start": at the first call of a session, the commit and the files that
+// Four kinds. "before-tests": the project before a test run, because a test suite can delete or overwrite files the command does not name: the
+// commit and the files that differ from it, or without git every file of a small project. "call": the files one call was about to change. "session-start": at the first call of a session, the commit and the files that
 // differed from it. "before-undo": the state an undo replaced, so an undo can be undone.
 // Never copied: credential files (.env, keys), folders a package manager or build rebuilds, and anything larger than the whole limit. The
 // manifest names what was left out. Nothing here follows a link: a link is saved as a link.
@@ -94,7 +95,10 @@ function survey(path, info, limit) {
 export function saveSnapshot({ dir, root, tool, note = "", paths = [], absent = [], kind = "call", session = null, limits = HOOK_LIMITS, extra = {}, protect = [], now = Date.now() }) {
   const most = kind === "before-undo" ? MAX_BEFORE_UNDO : limits.maxTotalBytes; const skipped = []; const items = []; let bytes = 0;
   const wanted = [...new Map(paths.map(path => [lower(resolve(path)), resolve(path)])).values()];
-  const outer = wanted.filter(path => !wanted.some(other => other !== path && within(path, other) && look(other)?.isDirectory()));
+  // A path inside a folder that is copied anyway is left out.
+  const folders = new Set(wanted.filter(path => look(path)?.isDirectory()).map(lower));
+  const covered = path => { for (let up = dirname(path), last = path; up !== last; last = up, up = dirname(up)) if (folders.has(lower(up))) return true; return false; };
+  const outer = wanted.filter(path => !folders.size || !covered(path));
   const gone = [...new Set(absent.map(path => resolve(path)))].filter(path => !look(path) && !isCredentialFile(path)).map(original => ({ original, folder: real(dirname(original)) }));
   const last = listHookSnapshots(dir)[0]; const number = (last?.number ?? 0) + 1; const stamp = new Date(now).toISOString();
   // The name sorts by time, and within a millisecond by number.
@@ -117,7 +121,7 @@ export function saveSnapshot({ dir, root, tool, note = "", paths = [], absent = 
       bytes += found.bytes;
     } catch (error) { no(error?.code ?? "cannot be read"); }
   }
-  if (!items.length && !gone.length && kind !== "session-start") { drop(dir, id); return { id: null, saved: [], skipped, bytes: 0 }; }
+  if (!items.length && !gone.length && kind !== "session-start" && !extra.head) { drop(dir, id); return { id: null, saved: [], skipped, bytes: 0 }; }
   mkdirSync(target, { recursive: true, mode: 0o700 });
   writeFileSync(join(target, "manifest.json"), JSON.stringify({ id, ts: stamp, number, kind, session, root, tool, args: String(note).slice(0, 500), bytes, items, absent: gone, skipped, ...extra }, null, 2), { mode: 0o600 });
   pruneHookSnapshots(dir, limits, [id, ...protect]);
@@ -148,6 +152,56 @@ export function saveSessionStart({ dir, root, session, limits = HOOK_LIMITS, now
   return saveSnapshot({ dir, root, tool: "session start", kind: "session-start", session, paths: fits, absent: state?.deleted ?? [], limits, extra: { head: state?.head ?? null, over }, now });
 }
 
+// ---------- before a test run ----------
+const NOT_BEFORE_TESTS = /^(node_modules|\.git|dist|build|out|\.next|\.turbo|\.cache|\.venv|venv|target|__pycache__|coverage|\.agentleisure)$/i;
+const MAX_TEST_FILES = 2000;
+// Every file of a project without git, or null when there are too many or they are too large.
+function smallProject(root, limit) {
+  const files = []; const stack = [root]; let bytes = 0; let seen = 0;
+  while (stack.length) {
+    const folder = stack.pop(); let entries = []; try { entries = readdirSync(folder, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      const path = join(folder, entry.name); if (++seen > MAX_TEST_FILES * 4) return null;
+      if (entry.isDirectory()) { if (!NOT_BEFORE_TESTS.test(entry.name)) stack.push(path); continue; }
+      if (!entry.isFile() || isCredentialFile(path)) continue;
+      bytes += look(path)?.size ?? 0; files.push(path); if (files.length > MAX_TEST_FILES || bytes > limit) return null;
+    }
+  }
+  return files;
+}
+/** The project before a test run. In git: the commit and copies of what differs from it, so this is fast in a large repository too. Without git:
+ *  all files of a small project. `paths` and `absent` are what the call names itself. The same state is not copied twice.
+ *  @returns {{ id: string | null, saved: string[], skipped: { path: string, why: string }[], bytes: number }} */
+export function saveBeforeTests({ dir, root, tool, note = "", paths = [], absent = [], session = null, limits = HOOK_LIMITS, now = Date.now() }) {
+  // Half of the space at most, so that older copies keep some room.
+  let room = Math.floor(limits.maxTotalBytes / 2); const top = gitTop(root); const state = top ? dirtyFiles(root) : null;
+  const plain = why => { const made = paths.length || absent.length ? saveSnapshot({ dir, root, tool, note, paths, absent, session, limits, now }) : { id: null, saved: [], skipped: [], bytes: 0 }; return { ...made, skipped: [...made.skipped, { path: root, why }] }; };
+  if (top && !state) return plain("no copy before the tests: git did not answer");
+  const all = state ? state.changed : smallProject(root, room); if (!all) return plain("no copy before the tests: the project has too many or too large files");
+  const files = []; const over = [];
+  for (const path of all) {
+    if (relative(root, path).split(/[\\/]/).some(part => NOT_BEFORE_TESTS.test(part)) || isCredentialFile(path)) continue;
+    const size = look(path)?.size ?? 0; if (size <= room && files.length < MAX_TEST_FILES) { room -= size; files.push(path); } else over.push({ path, why: "too large" });
+  }
+  const mark = createHash("sha256").update(JSON.stringify([state?.head ?? null, [...files, ...paths].map(path => { const info = look(path); return [path, info?.size, info?.mtimeMs]; }), absent, state?.deleted ?? []])).digest("hex");
+  const last = listHookSnapshots(dir)[0]; if (last?.kind === "before-tests" && last.mark === mark && !last.undone) return { id: last.id, saved: [], skipped: over, bytes: 0 };
+  return saveSnapshot({ dir, root, tool, note, kind: "before-tests", session, paths: [...files, ...paths], absent: [...absent, ...(state?.deleted ?? [])], limits, extra: { reason: "before a test run", head: state?.head ?? null, over, mark }, now });
+}
+/** Is anything different now from what a snapshot holds? For `undo --last`: a test run that changed nothing is no step to go back. */
+export function differsFrom(dir, manifest) {
+  try {
+    for (const item of manifest.items) {
+      const info = look(item.original); if (!info) return true;
+      if (item.type !== "file") { if (item.type === "dir") return true; continue; }
+      if (!info.isFile() || !readFileSync(item.original).equals(readFileSync(join(dir, manifest.id, item.stored)))) return true;
+    }
+    if ((manifest.absent ?? []).some(item => look(item.original))) return true;
+    if (!manifest.head) return false;
+    const known = new Set([...manifest.items, ...(manifest.absent ?? []), ...(manifest.over ?? []).map(item => ({ original: item.path })), ...(manifest.skipped ?? []).map(item => ({ original: item.path }))].map(item => lower(item.original)));
+    return names(git(manifest.root, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", manifest.head, "--"])).some(name => !known.has(lower(resolve(manifest.root, name))));
+  } catch { return true; }
+}
+
 // ---------- undo ----------
 /** Puts the files of a snapshot back. The present state is saved first.
  *  @returns {{ id: string, kind: string, restored: string[], removed: string[], failed: { path: string, why: string }[], skipped: { path: string, why: string }[], previous: string | null }} */
@@ -156,7 +210,7 @@ export function restoreHookSnapshot(dir, id, { limits = HOOK_LIMITS, now = Date.
   const items = manifest.items; const absent = manifest.absent ?? []; const known = new Set([...items, ...absent].map(item => lower(item.original)));
   // Files that were as in the commit when the session started come from git.
   const commits = [];
-  if (manifest.kind === "session-start" && manifest.head) for (const name of names(git(manifest.root, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", manifest.head, "--"]))) {
+  if (/^(session-start|before-tests)$/.test(manifest.kind) && manifest.head) for (const name of names(git(manifest.root, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", manifest.head, "--"]))) {
     const original = resolve(manifest.root, name); if (known.has(lower(original)) || (manifest.over ?? []).some(item => lower(item.path) === lower(original))) continue;
     try { commits.push({ original, data: git(manifest.root, ["cat-file", "--filters", `${manifest.head}:${name}`]) }); } catch { /* a file added since: it stays */ }
   }

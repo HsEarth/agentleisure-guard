@@ -1,11 +1,11 @@
 // `agentleisure-guard audit`: what is wrong in the instruction and config files the agents of this project read? Read-only, no network.
 // This file finds and reads the files; the rules are in audit-core.mjs, which the page agentleisure.com/safety/audit runs too.
-//   agentleisure-guard audit [dir | --file <path>] [--json|--sarif|--markdown] [--strict]
+//   agentleisure-guard audit [dir | --file <path>] [--json|--sarif|--markdown] [--strict] [--vet]
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { MAX_FILE_BYTES, auditFiles, auditSarif, decodeText, isAuditFile, renderAuditMarkdown, renderAuditText } from "./audit-core.mjs";
 
-const USAGE = `usage: agentleisure-guard audit [<dir> | --file <path>] [--json | --sarif | --markdown] [--strict]
+const USAGE = `usage: agentleisure-guard audit [<dir> | --file <path>] [--json | --sarif | --markdown] [--strict] [--vet]
 
 Looks for hidden instructions, orders to send data out or run downloaded code, switched-off permission checks, risky hooks and MCP
 servers, and secrets in CLAUDE.md, CLAUDE.local.md, AGENTS.md, SKILL.md, llms.txt, .cursorrules, .windsurfrules, .cursor/rules,
@@ -17,6 +17,7 @@ agentleisure.yaml and agentleisure.policy.json, in the folder and the folders be
 --sarif        SARIF 2.1.0, for GitHub Code Scanning
 --markdown     a table to paste into a pull request
 --strict       exit code 1 on a critical or high finding, or when a file could not be checked
+--vet          also check the skills, plugins and MCP servers of the folder and their scripts, as "agentleisure-guard vet --offline" does
 Exit codes: 0 done, also with findings; 1 --strict stopped it; 2 wrong option or no such path.
 `;
 const SKIP = new Set(["node_modules", ".git", ".next", ".venv", "venv", "__pycache__"]);
@@ -59,12 +60,12 @@ function labelOf(path, cwd) {
 const packageVersion = () => { try { return JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version; } catch { return null; } };
 
 export async function runAudit(argv = [], { cwd = process.cwd(), out = text => process.stdout.write(text), err = text => process.stderr.write(text) } = {}) {
-  let folder = null; let file = null; let format = null; let strict = false;
+  let folder = null; let file = null; let format = null; let strict = false; let vet = false;
   const fail = message => { err(`${message}\n${USAGE}`); return 2; };
   for (let index = 0; index < argv.length; index++) {
     const word = argv[index];
     if (word === "--help" || word === "-h") { out(USAGE); return 0; }
-    if (word === "--strict") strict = true;
+    if (word === "--strict") strict = true; else if (word === "--vet") vet = true;
     else if (word === "--json" || word === "--sarif" || word === "--markdown") {
       if (format && format !== word) return fail(`${format} and ${word} cannot be used together`);
       format = word;
@@ -78,6 +79,7 @@ export async function runAudit(argv = [], { cwd = process.cwd(), out = text => p
     else folder = word;
   }
   if (file && folder !== null) return fail("give a folder or --file, not both");
+  if (vet && (file || format === "--sarif" || format === "--markdown")) return fail("--vet needs a folder, and prints text or --json");
 
   const path = resolve(cwd, file ?? folder ?? ".");
   let place;
@@ -89,6 +91,11 @@ export async function runAudit(argv = [], { cwd = process.cwd(), out = text => p
   if (file) { found = { files: [], skipped: [] }; read(path, labelOf(path, resolve(cwd)), found.files, found.skipped); }
   else found = collectFiles(path);
   const report = auditFiles(found.files, { workspace: !file, version: packageVersion(), skipped: found.skipped });
+  if (vet) {
+    const { inspectSkills, renderVet } = await import("./vet.mjs"); const { report: skills } = await inspectSkills({ cwd: path });
+    out(format === "--json" ? `${JSON.stringify({ ...report, vet: skills }, null, 2)}\n` : `${renderAuditText(report)}\n${renderVet(skills, { version: report.version })}`);
+    return strict && [report, skills].some(item => item.counts.critical || item.counts.high || item.skipped.some(({ reason }) => !/^installed packages/.test(reason))) ? 1 : 0;
+  }
   out(format === "--json" ? `${JSON.stringify(report, null, 2)}\n` : format === "--sarif" ? `${JSON.stringify(auditSarif(report), null, 2)}\n` : format === "--markdown" ? renderAuditMarkdown(report) : renderAuditText(report));
   return strict && (report.counts.critical || report.counts.high || report.skipped.length) ? 1 : 0;
 }

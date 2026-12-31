@@ -84,6 +84,8 @@ export const PRESETS = deepFreeze({
   // Guardrails warn, secrets are masked, egress and drift stay off. Two things refuse: printing a secret file, and the hook's spend caps.
   standard: {
     mode: "warn",
+    confirm_external_actions: true,
+    subagents: { max_concurrent: 4, max_total: 12 },
     secrets: { mode: "enforce", read_mode: "enforce" },
     budget: { session_usd: 5, day_usd: 25, max_session_usd: 5, max_daily_usd: 25 },
   },
@@ -91,6 +93,8 @@ export const PRESETS = deepFreeze({
   // daemons, and writes stay inside the usual source folders.
   "sandbox-lockdown": {
     mode: "enforce",
+    confirm_external_actions: true,
+    subagents: { max_concurrent: 4, max_total: 12 },
     secrets: { mode: "enforce", read_mode: "enforce" },
     budget: { session_usd: 5, day_usd: 25, max_session_usd: 5, max_daily_usd: 25, loop: { repeats: 4 } },
     egress: { mode: "enforce", deny_all: true, allow_hosts: ["api.anthropic.com", "api.openai.com", "registry.npmjs.org", "github.com", "*.github.com"] },
@@ -105,6 +109,8 @@ export const TASK_PRESETS = deepFreeze({
   // For an agent that can pay: caps, expiry of queued actions, and no access to its own approval codes or caps.
   "spend-vault": {
     mode: "enforce",
+    confirm_external_actions: true,
+    subagents: { max_concurrent: 4, max_total: 12 },
     secrets: { mode: "enforce", read_mode: "enforce" },
     budget: { session_usd: 5, day_usd: 25, max_session_usd: 5, max_daily_usd: 25 },
     approval_isolation: { mode: "enforce" },
@@ -116,7 +122,7 @@ export const TASK_PRESETS = deepFreeze({
 // own: `init --preset <agent>` also installs the hook. OpenClaw has no hook yet, so its preset holds only what the local gateway does.
 const ENV_FILES = [".env", ".env.local", ".env.development", ".env.staging", ".env.production"];
 const forAgent = (extra = {}) => ({
-  mode: "enforce", secrets: { mode: "enforce", read_mode: "enforce" }, approval_isolation: { mode: "enforce", policy_files: ENV_FILES }, secret_guard: { mode: "enforce" }, sql_guard: { mode: "enforce" },
+  mode: "enforce", confirm_external_actions: true, subagents: { max_concurrent: 4, max_total: 12 }, secrets: { mode: "enforce", read_mode: "enforce" }, approval_isolation: { mode: "enforce", policy_files: ENV_FILES }, secret_guard: { mode: "enforce" }, sql_guard: { mode: "enforce" },
   drift: { mode: "enforce", block_background_daemons: true }, ...extra, budget: { mode: "enforce", session_usd: 5, day_usd: 20, max_session_usd: 5, max_daily_usd: 20, loop: { repeats: 4, error_repeats: 4 } },
 });
 export const AGENT_PRESETS = deepFreeze({

@@ -8,6 +8,7 @@
 //   agentleisure-guard blast [--fix] [--json]                   what your agent can break on this machine right now
 //   agentleisure-guard doctor [--strict] [--json]               is the guard switched on here, and with which settings
 //   agentleisure-guard audit [dir] [--strict] [--sarif]         hidden instructions, risky settings and secrets in agent config files
+//   agentleisure-guard vet [path] [--approve] [--offline]       look at skills, plugins and MCP servers before you trust them
 //   git diff | agentleisure-guard proof --diff - --claim "<text>"    does what the agent says it did fit the diff
 //   agentleisure-guard pr-comment --audit <json> --proof <json> both reports as one comment on a pull request
 //   agentleisure-guard hook [--agent <name>]                    the hook of Claude Code, Cursor, Codex, Windsurf, OpenHands (local rules)
@@ -98,6 +99,11 @@ const HELP = `agentleisure-guard: hard limits for AI agent tools
       version or over plain HTTP, secrets, a missing hook. Changes nothing, sends nothing.
       --strict: exit code 1 on a critical or high finding. Without it the exit code is 0, findings or not.
 
+  agentleisure-guard vet [<path>] [--approve [--force]] [--offline | --all-packages] [--json] [--strict]
+      Is this skill, plugin or MCP server safe to install? Orders and scripts that send out files or keys, encoded code, hidden characters,
+      reads of credentials, "run this without asking". Asks osv.dev about the versions of MCP and agent packages; --offline does not.
+      --approve remembers the content: the hook asks again when it changes. Without a path: the skill and MCP places of this project.
+
   agentleisure-guard proof [options] --diff <path | ->        for example: git diff | agentleisure-guard proof --diff - --claim "..."
       Options: --claim "<text>" | --claim-file <path>, --status-file <path>, --test-exit <code> [--test-output <path>],
       --json | --markdown | --sarif, --strict
@@ -179,7 +185,7 @@ const USAGE = `agentleisure-guard: checks what an AI agent is about to do, befor
 
 All commands: npx agentleisure-guard --help
 `;
-const COMMANDS = ["mcp", "policy", "undo", "checkpoint", "budget", "team", "blast", "doctor", "audit", "proof", "pr-comment", "hook", "init", "test", "gateway", "report", "defrag", "license", "check", "scan", "approvals", "approve", "deny", "help"];
+const COMMANDS = ["mcp", "policy", "undo", "checkpoint", "budget", "team", "blast", "doctor", "audit", "vet", "proof", "pr-comment", "hook", "init", "test", "gateway", "report", "defrag", "license", "check", "scan", "approvals", "approve", "deny", "help"];
 // The command a mistyped one is close to: one letter added, left out, changed or swapped, or its beginning.
 function closest(word) {
   const near = name => {
@@ -265,7 +271,7 @@ ${HELP}`); process.exit(2); }
   const id = rest.find((word, index) => !word.startsWith("--") && (dirFlag < 0 || index !== dirFlag + 1));
   const unknown = rest.find(word => word.startsWith("--") && !["--snapshots", "--list", "--last", "--json"].includes(word));
   const { CHECKPOINT_ID, describeCheckpoint, listCheckpoints, runUndo } = await import("./checkpoint.mjs");
-  const { gitTop, listHookSnapshots, projectStore, restoreHookSnapshot, snapshotLimits } = await import("./hook-snapshots.mjs"); const { projectRoot } = await import("./hook.mjs"); const { loadConfig } = await import("./gateway/config.mjs");
+  const { differsFrom, gitTop, listHookSnapshots, projectStore, restoreHookSnapshot, snapshotLimits } = await import("./hook-snapshots.mjs"); const { projectRoot } = await import("./hook.mjs"); const { loadConfig } = await import("./gateway/config.mjs");
   // Outside a git project there are no checkpoints, only the copies of the hook and of the MCP gateway.
   let checkpoints = []; if (dirFlag < 0) { try { checkpoints = listCheckpoints(); } catch { checkpoints = []; } }
   const root = gitTop(process.cwd()) ?? projectRoot(process.cwd()); const store = dirFlag < 0 ? projectStore(root) : null; const copies = store ? listHookSnapshots(store) : [];
@@ -297,7 +303,7 @@ The state before this restore is saved as ${result.previous}` : ""}
     // The newest of three: what the hook copied before a call, a checkpoint a person made, and what the MCP gateway copied for this project.
     const inProject = item => item.items.length > 0 && item.items.every(entry => { const way = relative(root, entry.original); return way && !way.startsWith("..") && !isAbsolute(way); });
     const all = gateway(); const taken = new Set(all.map(item => /^undo (\S+) /.exec(item.tool)?.[1]).filter(Boolean));
-    const choices = [...copies.filter(item => item.kind === "call" && !item.undone).map(item => ({ id: item.id, time: Date.parse(item.ts), run: undoHook })),
+    const choices = [...copies.filter(item => !item.undone && (item.kind === "call" || (item.kind === "before-tests" && differsFrom(store, item)))).map(item => ({ id: item.id, time: Date.parse(item.ts), run: undoHook })),
       ...checkpoints.filter(item => item.kind !== "before-undo").map(item => ({ id: item.id, time: Date.parse(item.created), run: chosen => { process.exitCode = runUndo(chosen, { json }); } })),
       ...all.filter(item => !item.tool.startsWith("undo ") && !taken.has(item.id) && (dirFlag >= 0 || inProject(item))).map(item => ({ id: item.id, time: Date.parse(item.ts), run: undoGateway }))];
     const newest = choices.reduce((best, item) => (best === null || item.time > best.time ? item : best), null);
@@ -341,6 +347,9 @@ The state before this restore is saved as ${result.previous}` : ""}
 } else if (command === "audit") {
   const { runAudit } = await import("./audit.mjs");
   process.exitCode = await runAudit(rest);
+} else if (command === "vet") {
+  const { runVet } = await import("./vet.mjs");
+  process.exitCode = await runVet(rest);
 } else if (command === "proof") {
   const { runProof } = await import("./proof.mjs");
   process.exitCode = await runProof(rest);

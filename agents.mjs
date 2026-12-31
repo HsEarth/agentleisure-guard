@@ -11,6 +11,8 @@ const HOOK = "npx -y agentleisure-guard hook";
 export const GUARD_HOOK = /agentleisure-guard[^\s"']*["']?\s+hook(?![\w-])|agent-guard-claude-hook\.mjs/;
 /** @param {string} matcher @param {string} command @param {object} [more] */
 const group = (matcher, command, more = {}) => ({ matcher, hooks: [{ type: "command", command, ...more }] });
+/** An entry of an event that has no matcher. @param {string} command */
+const always = command => ({ hooks: [{ type: "command", command }] });
 const cursor = { command: `${HOOK} --agent cursor` };
 // Windsurf runs `powershell` on Windows and `command` elsewhere. powershell -Command ends with 1, not 2, unless the code is passed on.
 const windsurf = { command: `${HOOK} --agent windsurf`, powershell: "npx.cmd -y agentleisure-guard hook --agent windsurf; exit $LASTEXITCODE", show_output: true };
@@ -18,12 +20,14 @@ const windsurf = { command: `${HOOK} --agent windsurf`, powershell: "npx.cmd -y 
 /** The agents by id: `file` is written by init --agent, `files` (project) and `home` are read by doctor, `events` is what init adds. */
 export const AGENTS = Object.freeze({
   claude: { name: "Claude Code", file: ".claude/settings.json", files: [".claude/settings.json", ".claude/settings.local.json"], home: [".claude/settings.json", ".claude/settings.local.json"],
-    events: { PreToolUse: [group("Bash|PowerShell|Read|Write|Edit|MultiEdit|NotebookEdit|WebFetch|mcp__.*", HOOK)] } },
+    // Stop checks "done" against the tests. The starts of subagents are counted before, their ends after (--track: nothing else happens there).
+    events: { PreToolUse: [group("Bash|PowerShell|Read|Write|Edit|MultiEdit|NotebookEdit|WebFetch|mcp__.*", HOOK), group("Task|Agent", HOOK)], PostToolUse: [group("Task|Agent", `${HOOK} --track`)],
+      Stop: [always(HOOK)], SubagentStop: [always(`${HOOK} --track`)] } },
   cursor: { name: "Cursor", file: ".cursor/hooks.json", files: [".cursor/hooks.json"], home: [".cursor/hooks.json"], top: { version: 1 },
     events: { beforeShellExecution: [cursor], beforeMCPExecution: [cursor], beforeReadFile: [cursor], preToolUse: [{ ...cursor, matcher: "Write|Delete" }] } },
   codex: { name: "Codex", file: ".codex/hooks.json", files: [".codex/hooks.json", ".codex/config.toml"], home: [".codex/hooks.json", ".codex/config.toml"],
     after: "Codex skips new hooks until you trust them: open /hooks in Codex.",
-    events: { PreToolUse: [group("Bash|apply_patch|mcp__.*", `${HOOK} --agent codex`)] } },
+    events: { PreToolUse: [group("Bash|apply_patch|mcp__.*", `${HOOK} --agent codex`)], Stop: [always(`${HOOK} --agent codex`)] } },
   windsurf: { name: "Windsurf", file: ".windsurf/hooks.json", files: [".windsurf/hooks.json"], home: [".codeium/windsurf/hooks.json"],
     events: { pre_run_command: [windsurf], pre_write_code: [windsurf], pre_read_code: [windsurf], pre_mcp_tool_use: [windsurf] } },
   openhands: { name: "OpenHands", file: ".openhands/hooks.json", files: [".openhands/hooks.json"], home: [".openhands/hooks.json"],

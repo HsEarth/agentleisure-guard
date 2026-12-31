@@ -13,6 +13,7 @@ import { matcherCovers } from "./audit-core.mjs";
 import { DEFAULTS, MODES, PRESETS, TASK_PRESETS, parseYaml } from "./gateway/config.mjs";
 import { AGENT_PRESETS, AGENT_TITLES, lintYaml } from "./gateway/presets.mjs";
 import { readSequences } from "./gateway/sequence-rules.mjs";
+import { agentLimits } from "./subagents.mjs";
 import { replayLimit } from "./gateway/context.mjs";
 import { journalOff } from "./gateway/journal.mjs";
 import { describeLicense, licenseStatus } from "./license.mjs";
@@ -97,7 +98,9 @@ function checkHooks(add, root, home) {
     const mcp = matchers.some(matcher => matcherCovers(matcher, "mcp__server__tool"));
     add(`hook-mcp:${agent}`, mcp ? "ok" : "warn", mcp ? `${agent}: MCP tool calls reach the hook` : ["claude", "codex"].includes(key) ? `${agent}: the matcher has no mcp__.*, so MCP tool calls are not checked` : `${agent}: MCP tool calls do not reach the hook`,
       mcp ? undefined : ["claude", "codex"].includes(key) ? "Add |mcp__.* to the PreToolUse matcher." : `Run "npx agentleisure-guard init --agent ${key} --force".`);
-    if (agent === "Claude Code" && !stop) add("hook-stop", "info", `${agent}: no Stop hook, so "tests are green" is not checked at the end of a turn`);
+    if (key === "claude" && !stop) add("hook-stop", "info", `${agent}: no Stop hook, so "tests are green" is not checked at the end of a turn`, 'Run "npx agentleisure-guard init --agent claude --force".');
+    if (key === "claude" && stop) add("hook-stop", "ok", `${agent}: "done" and "tests are green" are checked at the end of a turn`);
+    if (key === "claude" && !["Task", "Agent"].every(tool => matchers.some(matcher => matcherCovers(matcher, tool)))) add("hook-subagents", "info", `${agent}: the matcher leaves out Task and Agent, so subagents are not counted`, 'Run "npx agentleisure-guard init --agent claude --force".');
   }
   if (!wired) add("hook", "fail", "No agent runs the guard hook: nothing is checked before a tool call", "Run \"npx agentleisure-guard init --agent claude\" (or cursor, codex, windsurf, openhands, all).");
   return agents;
@@ -106,7 +109,7 @@ function checkHooks(add, root, home) {
 // ---------- agentleisure.yaml ----------
 const EXTRA_KEYS = { "": ["approval", "tests"], secrets: ["read_mode"], approval_isolation: ["mode", "policy_files"],
   write_boundary: ["mode", "enabled", "allow_test_runners", "writable_scratch_dirs", "source_paths"] };
-const TYPO_SECTIONS = ["budget", "egress", "drift", "anti_tamper", "sql_guard", "secret_guard", "secrets", "spend_vault", "action_ttl", "write_boundary"];
+const TYPO_SECTIONS = ["budget", "egress", "drift", "anti_tamper", "sql_guard", "secret_guard", "secrets", "spend_vault", "action_ttl", "write_boundary", "subagents", "skill_vetting"];
 const snake = key => key.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`);
 const leaves = (map, path = "") => Object.entries(map).flatMap(([key, item]) => (isMap(item) ? leaves(item, `${path}${key}.`) : [[`${path}${key}`, item]]));
 const at = (map, path) => path.split(".").reduce((node, key) => (isMap(node) ? node[key] : undefined), map);
@@ -165,6 +168,10 @@ function checkConfig(add, root, home) {
   add("sql_guard", "ok", `sql_guard: destructive SQL ${enforces(config.sql_guard) ? "is refused" : "asks a person"}`);
   const { rules } = readSequences(config.sequences);
   if (config.sequences) add("sequences", rules.length ? "ok" : "warn", rules.length ? `sequences: ${rules.length} rule${rules.length === 1 ? "" : "s"} (${rules.map(rule => rule.name).slice(0, 6).join(", ")}), ${modeOf("sequences") === "enforce" ? "enforced" : `recorded only (${modeOf("sequences")})`}` : "sequences: the section is there but has no usable rule, so it is off", rules.length ? undefined : "Name a preset or a rule in sequences.");
+  const limits = agentLimits(config); const count = value => (value === null ? "no limit" : value);
+  if (limits) add("subagents", [limits.concurrent, limits.total].some(Number.isNaN) ? "fail" : "ok", [limits.concurrent, limits.total].some(Number.isNaN) ? "subagents: a limit is not a whole number, so no subagent is started" : `subagents: ${count(limits.concurrent)} at the same time, ${count(limits.total)} in a session${limits.mode === "enforce" ? "" : `, recorded only (${limits.mode})`}`);
+  const vetting = config.skill_vetting; const off = vetting === false || vetting?.enabled === false;
+  add("skill_vetting", off ? "info" : "ok", off ? "skill_vetting: off, skills and MCP servers are installed without a question" : `skill_vetting: installing a skill, a plugin or an MCP server ${["warn", "observe"].includes(vetting?.mode) ? `is recorded only (${vetting.mode})` : "asks a person"}`);
   if (config.approval?.mode === "local") add("approvals", "ok", "approval: local, questions wait for \"agentleisure-guard approve <id>\" on this machine");
   const keyPlaces = listOf(config.secret_guard?.allow).length;
   add("secret_guard", "ok", `secret_guard: sending secrets is refused, a key written into a file ${enforces(config.secret_guard) ? "too" : "asks a person"}${keyPlaces ? ` (${keyPlaces} exception${keyPlaces === 1 ? "" : "s"})` : ""}`);

@@ -9,12 +9,13 @@
 //           output: 4
 //
 // Where the numbers come from: Claude Code names its transcript in every hook event, and each answer in it carries the model and the tokens
-// it used. The hook reads what was added since the last call. Other agents and scripts can report usage with `agentleisure-guard budget record`.
-// The totals are in .agentleisure/budget-state.json in the project. This is an estimate from list prices, not the bill: subagents with a
-// transcript of their own, discounts and server-side tools are not in it. The last answer before a cap can go over it. Keep a limit at the
+// it used. The hook reads what was added since the last call. Subagents write transcripts of their own, next to that of the session
+// (<session>/subagents/*.jsonl); what they used counts for the session and the day as well. Other agents and scripts can report usage with `agentleisure-guard budget record`.
+// The totals are in .agentleisure/budget-state.json in the project. This is an estimate from list prices, not the bill: discounts and
+// server-side tools are not in it, and neither is a subagent whose transcript is somewhere else. The last answer before a cap can go over it. Keep a limit at the
 // provider too. Off until a cap is set.
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { costOf } from "./gateway/budget.mjs";
 
 export const BUDGET_STATE = ".agentleisure/budget-state.json";
@@ -53,6 +54,8 @@ function writeSpend(root, state, now) {
   for (const day of Object.keys(state.days)) if (day < oldest) delete state.days[day];
   const old = Object.entries(state.sessions).sort(([, a], [, b]) => (b.updated ?? 0) - (a.updated ?? 0)).slice(KEEP_SESSIONS);
   for (const [id] of old) delete state.sessions[id];
+  // The ids of counted answers are only needed while a session can still gain transcripts.
+  for (const item of Object.values(state.sessions)) if (item.seen && now - (item.updated ?? 0) > 2 * 86_400_000) delete item.seen;
   const path = join(root, BUDGET_STATE); const folder = dirname(path);
   mkdirSync(folder, { recursive: true });
   if (!existsSync(join(folder, ".gitignore"))) writeFileSync(join(folder, ".gitignore"), "*\n"); // local numbers, not for the repository
@@ -101,10 +104,11 @@ function readNewLines(path, offset) {
   } finally { closeSync(file); }
 }
 /** Counts what a transcript gained since the last call. Changes `state`. @returns {boolean} whether something changed */
-export function readTranscript(state, { session, path, rates = {}, now = Date.now() }) {
-  const entry = sessionOf(state, session); const source = entry.source?.path === path ? entry.source : { path, offset: 0, last: {} };
+export function readTranscript(state, { session, path, rates = {}, now = Date.now() }) { return readUsage(state, { session, path, rates, now, agent: false }); }
+function readUsage(state, { session, path, rates, now, agent }) {
+  const entry = sessionOf(state, session); const known = agent ? entry.agents?.[path] : entry.source; const source = known && (agent || known.path === path) ? known : { ...(agent ? {} : { path }), offset: 0, last: {} };
   const { lines, offset, restarted } = readNewLines(path, source.offset);
-  if (offset === source.offset && entry.source && !lines.length) return false;
+  if (offset === source.offset && known && !lines.length) return false;
   if (restarted) source.last = {};
   for (const line of lines) {
     if (!line.includes('"usage"')) continue;
@@ -117,14 +121,59 @@ export function readTranscript(state, { session, path, rates = {}, now = Date.no
     const { usd, known } = usageCost(message.model, usage, rates);
     const id = String(message.id ?? item.uuid ?? offset); const time = Date.parse(item.timestamp ?? ""); const day = dayOf(Number.isNaN(time) ? now : time);
     const add = (bucket, before) => { bucket.usd += Math.max(0, usd - (before ?? 0)); if (before === undefined) { bucket.calls += 1; if (!known) bucket.unknown = (bucket.unknown ?? 0) + 1; } };
-    add(entry, source.last[id]);
-    source.last[id] = Math.max(usd, source.last[id] ?? 0);
+    // A subagent that starts from a copy of the conversation repeats the answers of the session in its own file.
+    entry.seen ??= {}; const before = source.last[id] ?? (agent ? entry.seen[id] : undefined); add(entry, before);
+    source.last[id] = Math.max(usd, before ?? 0); entry.seen[id] = Math.max(usd, entry.seen[id] ?? 0);
     if (day >= dayOf(now - KEEP_DAYS * 86_400_000)) { const bucket = dayIn(state, day); bucket.seen ??= {}; add(bucket, bucket.seen[id]); bucket.seen[id] = Math.max(usd, bucket.seen[id] ?? 0); }
   }
   // Only the latest answers can still grow.
   source.last = Object.fromEntries(Object.entries(source.last).slice(-20)); source.offset = offset;
-  entry.source = source; entry.updated = now;
+  if (agent) (entry.agents ??= {})[path] = source; else entry.source = source;
+  entry.updated = now;
   return true;
+}
+
+const MAX_AGENT_FILES = 500;
+// Is this the transcript of a subagent of the session? Its first line names it: as the parent, or, in an agent-<id>.jsonl, as the session.
+// null while the first line is still being written.
+function belongsTo(path, session) {
+  try {
+    const file = openSync(path, "r"); let head = "";
+    try { const buffer = Buffer.alloc(16 * 1024); head = buffer.toString("utf8", 0, readSync(file, buffer, 0, buffer.length, 0)); } finally { closeSync(file); }
+    if (!head.includes("\n") && head.length < 16_000) return null;
+    const names = /^agent-/i.test(basename(path)) ? /"(?:parentSessionId|parent_session_id|sessionId|session_id)"\s*:\s*"([^"]+)"/g : /"(?:parentSessionId|parent_session_id)"\s*:\s*"([^"]+)"/g;
+    return [...head.matchAll(names)].some(match => match[1] === session);
+  } catch { return false; }
+}
+/** The transcripts of a session's subagents: <session>/subagents/ next to its own transcript, and files next to it that name the session.
+ *  @param {string} path the transcript of the session @param {string} session @param {string[]} [others] names already known to belong elsewhere */
+export function subagentTranscripts(path, session, others = []) {
+  const folder = dirname(path); const own = basename(path).replace(/\.jsonl$/i, ""); const files = []; const strangers = [];
+  const enter = (place, depth) => {
+    let items = []; try { items = readdirSync(place, { withFileTypes: true }); } catch { return; }
+    for (const item of items) { if (item.isDirectory() && depth < 3) enter(join(place, item.name), depth + 1); else if (item.isFile() && /\.jsonl$/i.test(item.name)) files.push(join(place, item.name)); }
+  };
+  enter(join(folder, own, "subagents"), 0);
+  // Older versions of Claude Code put agent-<id>.jsonl next to the session's file.
+  let names = []; try { names = readdirSync(folder).filter(name => /\.jsonl$/i.test(name) && name !== basename(path)); } catch { names = []; }
+  const known = new Set(others);
+  for (const name of names.filter(item => !known.has(item)).slice(-MAX_AGENT_FILES)) {
+    const file = join(folder, name); let old = false; try { old = statSync(file).mtimeMs + 86_400_000 < statSync(path).birthtimeMs; } catch { continue; }
+    const own = old ? false : belongsTo(file, session); if (own) files.push(file); else if (own === false) strangers.push(name);
+  }
+  return { files: files.slice(0, MAX_AGENT_FILES), strangers };
+}
+/** Counts what the subagents of a session used since the last call. Changes `state`. @returns {boolean} whether something changed */
+export function readSubagents(state, { session, path, rates = {}, now = Date.now() }) {
+  const entry = sessionOf(state, session); const { files, strangers } = subagentTranscripts(path, session, entry.others ?? []); let changed = false;
+  for (const file of files) { try { changed = readUsage(state, { session, path: file, rates, now, agent: true }) || changed; } catch { /* unreadable now: read at the next call */ } }
+  if (strangers.length) { entry.others = [...(entry.others ?? []), ...strangers].slice(-MAX_AGENT_FILES); changed = true; }
+  return changed;
+}
+/** The transcript of the session. A subagent's own file stands for that of its session. @param {unknown} path */
+function sessionTranscript(path) {
+  if (typeof path !== "string" || !path) return null;
+  const above = /^(.*)[\\/]subagents[\\/].*\.jsonl$/i.exec(path); return above && existsSync(`${above[1]}.jsonl`) ? `${above[1]}.jsonl` : path;
 }
 
 const money = value => `$${value.toFixed(value > 0 && value < 0.1 ? 4 : 2)}`;
@@ -142,9 +191,10 @@ export function capReached(spent, caps) {
  *  @param {{ session_id?: string, transcript_path?: string }} event @param {{ config: any, root: string, now?: number }} options */
 export function spendVerdict(event, { config, root, now = Date.now() }) {
   const caps = spendCaps(config); if (!capsActive(caps)) return null;
-  const session = String(event?.session_id ?? "none"); const state = readSpend(root); const path = event?.transcript_path;
-  if (typeof path === "string" && path && existsSync(path)) {
+  const session = String(event?.session_id ?? "none"); const state = readSpend(root); const path = sessionTranscript(event?.transcript_path);
+  if (path && existsSync(path)) {
     let changed = false; try { changed = readTranscript(state, { session, path, rates: caps.rates, now }); } catch { /* unreadable now: the totals so far still count */ }
+    try { changed = readSubagents(state, { session, path, rates: caps.rates, now }) || changed; } catch { /* the same */ }
     if (changed) { try { writeSpend(root, state, now); } catch { /* read again from the same place at the next call */ } }
   }
   return capReached(spentIn(state, session, now), caps);
@@ -158,7 +208,7 @@ const USAGE = `usage: agentleisure-guard budget [status] [--session <id>] [--jso
 
 Hard USD caps for this project: budget.max_session_usd and budget.max_daily_usd in agentleisure.yaml. Once one is reached, the hook
 refuses every tool call. The totals are in ${BUDGET_STATE}: an estimate from list prices, not the bill.
-Usage of Claude Code is read from its transcript; for anything else use record.
+Usage of Claude Code and its subagents is read from their transcripts; for anything else use record.
 Exit codes: 0 done (status: under the caps), 1 cannot be read or written, 2 wrong option, 3 status: a cap is reached.
 `;
 export function runBudget(argv = [], { root, config, now = Date.now(), env = process.env, out = text => process.stdout.write(text), err = text => process.stderr.write(text) }) {

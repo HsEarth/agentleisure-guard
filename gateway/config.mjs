@@ -45,8 +45,18 @@ export const DEFAULTS = {
   // allow: paths the agent may change anyway, for example the source folder of a project that develops a hook.
   anti_tamper: { allow: [] },
   // Copies the hook makes before a call changes files, for `undo --last`: at most this many and this much for one project, the oldest go first.
-  // enabled: false (or snapshots: off) stops them.
-  snapshots: { enabled: true, max_count: 100, max_total_mb: 25 },
+  // enabled: false (or snapshots: off) stops them. before_tests: the project is copied before a test run as well.
+  snapshots: { enabled: true, max_count: 100, max_total_mb: 25, before_tests: true },
+  // true: git push, merges into main, published packages, deployments, ssh, mails, payments and purchases need a person, in every mode.
+  // { mode: warn } only records them. Every preset sets it; without a line in the file it is off.
+  confirm_external_actions: false,
+  // Installing or changing an agent skill, a plugin or an MCP server needs a person, and so does one that changed since a person approved it
+  // with the vet command. On without a line in the file. mode: warn or observe only records; enabled: false is off.
+  skill_vetting: { enabled: true, mode: null },
+  // Subagents of one session (hook): how many at the same time, and how many in all. null: no limit; every preset for an agent with a hook
+  // sets 4 and 12. on_limit: deny or ask. stale_minutes: one that never reported its end counts as running for this long at most.
+  // They hold in every top-level mode; mode: warn or observe in this section only records.
+  subagents: { mode: null, max_concurrent: null, max_total: null, on_limit: "deny", stale_minutes: 30 },
   // Destructive SQL and database calls always need a person. mode: enforce in this section refuses them instead; the
   // top-level mode does not, so a file written before this section existed decides as it did.
   sql_guard: { mode: null },

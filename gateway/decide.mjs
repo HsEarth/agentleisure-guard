@@ -18,6 +18,7 @@ function enforced(config) {
   return {
     ...(on("egress") && egress ? { egress: { denyAll: egress.deny_all === true, allowHosts: listOf(egress.allow_hosts) } } : {}),
     ...(on("drift") && drift ? { blockBackgroundDaemons: drift.block_background_daemons === true, allowed_roots: listOf(drift.allowed_roots) } : {}),
+    ...(config.confirm_external_actions ? { confirm_external_actions: config.confirm_external_actions } : {}),
     ...(config.sql_guard?.mode === "enforce" ? { sql_guard: true } : {}), ...(config.secret_guard?.mode === "enforce" ? { secret_guard: config.secret_guard } : {}),
   };
 }

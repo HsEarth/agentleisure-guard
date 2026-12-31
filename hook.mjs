@@ -31,9 +31,11 @@
 //    (a .guard-stop file in the project, or GUARD_KILL_FILE).
 //  - hard USD caps (spend-killswitch.mjs): budget.max_session_usd / max_daily_usd in agentleisure.yaml. Once the estimate from the transcript
 //    reaches one, every call is refused. Off until set.
-//  - done-gate (Stop event): reruns the tests; "done/green" while they fail is sent back to the agent.
+//  - done-gate (Stop event): "done/green" makes it rerun the tests; while they fail the claim is sent back to the agent. Work that is called
+//    done although the session changed code and ran no test is a warning.
 //  - undo (hook-snapshots.mjs): before a call that is let through, or put to a person, the files it names are copied, and at the first call of
-//    a session the files that differ from the last commit. `agentleisure-guard undo --last` brings them back. `snapshots: off` stops it.
+//    a session the files that differ from the last commit. Before a test run the project is copied, in case the tests delete something.
+//    `agentleisure-guard undo --last` brings them back. `snapshots: off` stops it.
 //  - opt-in guardrails (agentleisure.yaml egress: / drift:): an egress host allowlist, persistent background daemons,
 //    and writes outside drift.allowed_roots. Off until configured.
 //  - opt-in boundary rules (agentleisure.yaml approval_isolation, spend_vault, action_ttl, allowed_commands): the agent's
@@ -45,25 +47,39 @@
 //  - destructive SQL (databaseMutation in agent-guard.mjs): DROP, TRUNCATE, DELETE and UPDATE of every row, ALTER ... DROP,
 //    GRANT ALL, COPY ... PROGRAM and the MongoDB equivalents, in the query fields of MCP calls and in what a command gives to
 //    psql, mysql, sqlite3, mongosh... A person is asked; sql_guard.mode: enforce in agentleisure.yaml refuses.
-//  - sequences (sequences.mjs, opt-in): "after A, refuse or review B" over the calls of a session, such as reading .env and then curl.
+//  - any change in a database that looks like production (sql_production in agent-guard.mjs), a DELETE with a good WHERE too: a question.
+//  - copies that delete (mirrorDelete in agent-guard.mjs): rsync --delete, robocopy /MIR, aws s3 sync --delete, rclone sync, git worktree remove
+//    --force. A question; refused for the home folder, a system folder and an empty variable.
+//  - scripts the command starts (bash ./clean.sh, node wipe.mjs, ./x.ps1) and inline code: the first 64 KB are read, and a recursive delete, a
+//    mirror or a DROP TABLE in them is a question that names the script.
+//  - external actions (confirm_external_actions, in every preset, off without the setting): git push, merges into main, published packages,
+//    deployments, ssh, mails, payments and purchases in a browser are a question.
+//  - installs of agent skills, plugins and MCP servers (vet-core.mjs, skill_vetting): npx skills add, claude mcp add, claude plugin install, a clone
+//    into a skills folder, an edit of SKILL.md or mcp.json. A question, with what the check found in the text. A skill that a person approved
+//    with the vet command and that changed on disk since is a question too (vet.mjs).
+//  - subagents (subagents.mjs, off until a limit is set, 4 and 12 in the presets): at most so many at the same time and in one session.
+//  - sequences (sequences.mjs, opt-in):"after A, refuse or review B" over the calls of a session, such as reading .env and then curl.
 //  - local approvals (local-approvals.mjs, approval.mode: local): a question waits for `agentleisure-guard approve <id>` in a terminal of the
 //    owner. The agent's own calls that change that folder, name it in a command or run approve are refused, whatever the settings say.
 //  - commands in disguise (allReadings in agent-guard.mjs): bash -c, eval, python -c "os.system(...)", base64 into a shell, r''m, a=rm; $a.
 //    Each reading goes through all the rules above. Text that is decoded or downloaded and then run is a question (kind "hidden-code").
-import { appendFileSync, existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { createHash, randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DATABASE_RULES, DEFAULT_DESTRUCTIVE, GUARD_CODE, HOOK_CONFIG, KNOWN_SUBSTITUTION, MESSAGE_COMMAND, NETWORK_COMMAND, RULE_FILES, allReadings, backgroundDaemon, blockedHost, boundaryRules, commandNotListed, createSecretRedactor, databaseMutation, egressActive, egressHosts, enforces, hasKey, invocation, isMcpTool, mcpFields, nestedCommands, redactSecrets, refusesSql, scanText, secretCopy, secretLoop, secretRead as readsSecretFile, secretSend, secretWrite, selfApproval, shellSecretSend, shellWriteBreach, spendAmount, staleAction, vaultRefusal, withoutData, withoutHarmlessSql, writeTargets } from "./agent-guard.mjs";
+import { DATABASE_RULES, DEFAULT_DESTRUCTIVE, GUARD_CODE, HOOK_CONFIG, KNOWN_SUBSTITUTION, MESSAGE_COMMAND, NETWORK_COMMAND, RULE_FILES, allReadings, backgroundDaemon, blockedHost, boundaryRules, commandNotListed, confirmMode, createSecretRedactor, databaseMutation, egressActive, egressHosts, enforces, externalAction, hasKey, inlinePrograms, invocation, isMcpTool, mcpFields, mirrorDelete, mirrorIn, nestedCommands, redactSecrets, refusesSql, runsTests, scanText, scriptDeletes, secretCopy, secretLoop, secretRead as readsSecretFile, secretSend, secretWrite, selfApproval, shellSecretSend, shellWriteBreach, spendAmount, staleAction, startedScripts, vaultRefusal, withoutData, withoutHarmlessSql, writeTargets } from "./agent-guard.mjs";
 import { AGENTS, agentOfEvent, readEvent, refusal } from "./agents.mjs";
-import { claimsGreen, claimsReady } from "./claims.mjs";
+import { admitsUntested, claimsGreen, claimsReady } from "./claims.mjs";
 import { MODES, loadConfig, modeOf } from "./gateway/config.mjs";
-import { gitTop, dirtyFiles, projectStore, saveSessionStart, saveSnapshot, snapshotLimits } from "./hook-snapshots.mjs";
+import { gitTop, dirtyFiles, projectStore, saveBeforeTests, saveSessionStart, saveSnapshot, snapshotLimits } from "./hook-snapshots.mjs";
 import { approvalMinutes, approvalsDir, commandNamesApprovals, requestLocalApproval, usesLocalApproval, waitingText } from "./local-approvals.mjs";
 import { recordCall, sequenceVerdict } from "./sequences.mjs";
 import { spendVerdict } from "./spend-killswitch.mjs";
+import { dropAgent, endAgent, startAgent } from "./subagents.mjs";
+import { agentPart, findingsText, installCommand, unpackTarget, vetFiles, vetKind } from "./vet-core.mjs";
+import { changedUnits, vettedPath } from "./vet.mjs";
 import { INTEGRITY_TITLES, TEST_PATH, changeEvents, commandEvents } from "./integrity.mjs";
 
 const FILE_TOOLS = /^(Write|Edit|MultiEdit|NotebookEdit)$/;
@@ -140,7 +156,7 @@ function mandateRel(root, home, path, places = null) {
 // it, the folder the session started in, and the home folder. Of GUARD_CODE only existing files count, so installing the
 // guard asks nothing.
 const GUARD_DIR = norm(dirname(fileURLToPath(import.meta.url))); // the package this hook runs from
-const GUARD_PARTS = ["hook.mjs", "agent-guard.mjs", "agents.mjs", "integrity.mjs", "claims.mjs", "cli.mjs", "spend-killswitch.mjs", "hook-snapshots.mjs", "local-approvals.mjs", "sequences.mjs", "gateway/sequence-rules.mjs", "gateway/config.mjs", "gateway/presets.mjs", "gateway/approval.mjs", "gateway/journal.mjs"];
+const GUARD_PARTS = ["hook.mjs", "agent-guard.mjs", "agents.mjs", "integrity.mjs", "claims.mjs", "cli.mjs", "spend-killswitch.mjs", "hook-snapshots.mjs", "local-approvals.mjs", "sequences.mjs", "subagents.mjs", "vet-core.mjs", "vet.mjs", "gateway/sequence-rules.mjs", "gateway/config.mjs", "gateway/presets.mjs", "gateway/approval.mjs", "gateway/journal.mjs"];
 const slashes = path => path.replace(/\\/g, "/");
 
 // The real location of a path that may not exist yet, so a link or a short 8.3 name does not hide a guard file.
@@ -205,7 +221,7 @@ function guardPlaces(event, options = {}) {
     const at = configRoot(event, root);
     allow = listOf((options.config ?? loadConfig(null, at)).anti_tamper?.allow).map(entry => norm(isAbsolute(fromShell(entry)) ? fromShell(entry) : join(at, entry))).flatMap(path => [path, realForm(path)]);
   } catch { /* an unreadable config opens nothing */ }
-  return { bases, homes: [home, realForm(home)], allow, scripts: wiredScripts(root, home) };
+  return { bases, homes: [home, realForm(home)], allow, scripts: [...wiredScripts(root, home), ...(env.AGENTLEISURE_VETTED ? [norm(env.AGENTLEISURE_VETTED)] : [])] };
 }
 
 // The name of the guard file a path is, or null.
@@ -496,7 +512,7 @@ function findDeletions(text, cwd, env) {
   const vars = { [SHELL_ENV]: env ?? process.env, [SHELL_CWD]: norm(cwd), [FROM_COMMAND]: new Set() }; const lists = {}; let base = norm(cwd);
   const madeLinks = []; // links this same command makes first: ln -s ~ x && rm -rf x/
   const loops = {}; // PowerShell foreach variable -> list of paths (null when the list is unknown)
-  const result = { targets: [], emptyVar: false, unknown: false, substituted: false, unreadable: false, through: new Map(), analysed: new Set() };
+  const result = { targets: [], emptyVar: false, unknown: false, substituted: false, unreadable: false, through: new Map(), analysed: new Set(), mirrors: [] };
   const parts = splitCommands(text);
   for (let index = 0; index < parts.length; index++) {
     const part = parts[index];
@@ -547,6 +563,13 @@ function findDeletions(text, cwd, env) {
         if (/(^|[\\/])\.\.([\\/]|$)/.test(word.value) && !word.glob) { const plain = absolute(word.value); const real = walked(base, word.value); if (lower(realForm(plain)) !== lower(realForm(real))) { result.targets.push(real); result.through.set(real, plain); } }
       }
     };
+    const mirror = mirrorDelete(program.replace(/^.*[\\/]/, "").replace(/\.exe$/i, "").toLowerCase(), args.map(word => word.value));
+    if (mirror) {
+      const places = mirror.places.map(at => args[at]); const far = value => /^(?:[a-z][a-z0-9+.-]+:\/\/|(?:[^\s/\\:@]+@)?[\w.[\]-]{2,}::?)/i.exec(value)?.[0];
+      result.mirrors.push({ what: mirror.what, empty: args.some(word => word.emptyVar), unknown: places.some(word => word.opaque || word.substituted || word.unreadable),
+        places: places.filter(word => !word.opaque && !word.substituted && !word.unreadable).map(word => { const host = far(word.value); return host ? { host, path: word.value.slice(host.length), name: word.value } : { path: absolute(word.value), name: word.value }; }) });
+      continue;
+    }
     if (program === "ln" && args.some(word => /^(-[a-zA-Z]*s[a-zA-Z]*|--symbolic)$/.test(word.value))) {
       const [from, name] = args.filter(word => !word.value.startsWith("-"));
       if (from) { const at = name ? absolute(name.value) : join(base, from.value.split(/[\\/]/).filter(Boolean).pop() ?? "link"); madeLinks.push({ name: at, to: from.substituted || from.opaque || from.unreadable ? null : norm(isAbsolute(fromShell(from.value)) ? fromShell(from.value) : join(dirname(at), from.value)) }); }
@@ -661,6 +684,74 @@ function judgeDeletion(found, root, home) {
   if (worst.link) return { decision: "deny", kind: "delete", reason: `this would delete ${worst.why}. A delete through a link can empty what is behind it. Ask the user to remove the link, or to name the real folder.` };
   if (worst.level === "mandate") return { decision: "ask", kind: "mandate", reason: `this would delete ${worst.why}. A human must confirm it.` };
   return { decision: worst.level === "deny" ? "deny" : "ask", kind: "delete", reason: `this would delete ${worst.why}${found.targets.length > 1 ? ` (${found.targets.length} paths after expansion)` : ""}.${worst.level === "deny" ? "" : " A human must confirm it."}` };
+}
+
+// Copies that delete (rsync --delete, robocopy /MIR...): a question, and a refusal where a mistake cannot be repaired.
+function judgeMirrors(found, root, home) {
+  let asked = null;
+  for (const { what, empty, places } of found.mirrors) {
+    const no = why => ({ decision: "deny", kind: "mirror-delete", reason: `this ${what}, ${why}. Do not run it; tell the user instead.` });
+    if (empty) return no("and an empty variable is part of its paths, so it could empty a system folder");
+    for (const { host, path, name } of places) {
+      if (host !== undefined) { if (!/:\/\/$/.test(host) && (/^~?[\\/]*$/.test(path) || SYSTEM_DIRS.some(dir => path.replace(/[\\/]+$/, "") === dir))) return no(`here in the home or a system folder of another machine (${name})`); continue; }
+      const { real, link } = follow(path); const scratch = [tmpdir(), ...(isWindows ? [] : ["/tmp", "/var/tmp"])].some(dir => inside(path, dir) && !inside(dir, path));
+      for (const target of link && !scratch ? [path, real] : [path]) if (isSystem(target)) return no(`here in a system folder (${target})`); else if (inside(home, target)) return no("here in the whole home folder");
+    }
+    asked ??= { decision: "ask", kind: "mirror-delete", reason: `this ${what}${places.length ? `, here in ${places.map(({ name, path, host }) => (host === undefined && inside(root, path) ? "the project itself" : name)).join(", ")}` : ""}. A human must confirm it.` };
+  }
+  return asked;
+}
+
+// ---------- scripts a command starts, and inline code ----------
+const MAX_SCRIPT = 64 * 1024; const MAX_SCRIPTS = 12;
+// The first 64 KB of a regular text file, or null.
+function readStart(path) {
+  try {
+    if (!statSync(path).isFile()) return null;
+    const file = openSync(path, "r");
+    try { const buffer = Buffer.alloc(MAX_SCRIPT); const text = buffer.toString("utf8", 0, readSync(file, buffer, 0, MAX_SCRIPT, 0)); return text.includes("\0") ? null : text; } finally { closeSync(file); }
+  } catch { return null; }
+}
+const NPM_RUN = /\b(?:npm|pnpm|yarn|bun)(?:\.cmd|\.ps1|\.exe)?\s+(?:-{1,2}[\w-]+\s+)*(?:run(?:-script)?\s+)?(?:-{1,2}[\w-]+\s+)*([\w:.-]+)/gi;
+function packageScripts(command, cwd) {
+  const matches = [...command.matchAll(NPM_RUN)]; if (!matches.length) return [];
+  let scripts = {}; try { scripts = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")).scripts ?? {}; } catch { return []; }
+  return matches.map(match => scripts[match[1] === "t" ? "test" : match[1]]).filter(script => typeof script === "string");
+}
+// The scripts a command line starts: { name, path, source, folder, direct }. `direct`: named in the command itself, not in an npm script.
+function scriptsOf(command, cwd, home, direct = true, depth = 0, known = new Set()) {
+  const out = [];
+  // $path = 'db/x.sql' in PowerShell only names a file; $out = ./x.ps1 and & './x.ps1' run one.
+  const runs = command.replace(/(^|[;\n])\s*\$[\w:]+\s*=\s*(?:"[^"\n]*"|'[^'\n]*')\s*(?=[;\n]|$)/g, "$1");
+  for (const { path: named, folder } of startedScripts(runs)) {
+    const step = (base, value) => { const path = fromShell(value.replace(/^~(?=$|[\\/])/, () => home)); return norm(isAbsolute(path) ? path : join(base, path)); };
+    const from = folder.reduce(step, cwd); const path = step(from, named);
+    if (known.has(path) || known.size >= MAX_SCRIPTS || /(^|[\\/])node_modules([\\/]|$)/.test(path) || GUARD_CODE.test(slashes(path)) || inside(path, GUARD_DIR)) continue;
+    const source = readStart(path); if (source === null) continue;
+    known.add(path); out.push({ name: slashes(named), path, source, folder: from, direct });
+    if (depth < 2 && /\.(sh|bash|zsh|ps1|cmd|bat)$|^[^.]*$/i.test(path.split(/[\\/]/).pop())) out.push(...scriptsOf(source, from, home, direct, depth + 1, known));
+  }
+  if (depth < 2) for (const script of packageScripts(command, cwd)) out.push(...scriptsOf(script, cwd, home, false, depth + 1, known));
+  if (depth < 2) for (const { program, code } of inlinePrograms(command)) if (/sh$|^(powershell|cmd)$/.test(program)) out.push(...scriptsOf(code, cwd, home, direct, depth + 1, known));
+  return out;
+}
+const HASH_COMMENTS = /\.([cm]?[jt]sx?|php)$/i;
+/** What a started script or inline code deletes: { decision, kind, reason, name }, or null. Refused when it is the home or a system folder. */
+function scriptVerdict(command, { cwd, root, home, env }) {
+  let asked = null;
+  for (const { name, path, source, folder, direct } of scriptsOf(command, cwd, home)) {
+    const code = /\.([cm]?[jt]sx?|py|rb|pl|php)$/i.test(path);
+    const text = code ? source.split(/\r?\n/).filter(line => RUNS_PROGRAM.test(line) || /^\s*(const|let|var)\s+[\w$]+\s*=/.test(line)).filter(line => !/^\s*del\s/.test(line)).join("\n") : source.replace(/^\s*#.*$/gm, "");
+    let worst = null; try { const found = findDeletions(text, folder, env); worst = [judgeMirrors(found, root, home), found.emptyVar ? null : judgeDeletion(found, root, home)].find(item => item?.decision === "deny"); } catch { worst = null; }
+    if (worst) return { ...worst, name, reason: worst.reason.replace(/^this (would )?/, (_, would) => `this starts ${name}, which ${would ?? ""}`) };
+    const deletes = scriptDeletes(source, { hash: !HASH_COMMENTS.test(path) });
+    if (deletes && (direct || !deletes.rebuilt)) asked ??= { decision: "ask", kind: "script-delete", name, reason: `this starts ${name}, a script that deletes files or data (${deletes.found.join(", ")}). A human must confirm it.` };
+  }
+  if (!asked) for (const { program, code } of inlinePrograms(command)) {
+    const deletes = scriptDeletes(code, { hash: !/^(node|deno|bun|php)$/.test(program) });
+    if (deletes && !deletes.rebuilt) { asked = { decision: "ask", kind: "script-delete", name: null, reason: `the ${program} code in this command deletes files or data (${deletes.found.join(", ")}). A human must confirm it.` }; break; }
+  }
+  return asked;
 }
 
 // ---------- writes to protected files ----------
@@ -865,6 +956,7 @@ function tamperedFile(source, { cwd, root, home, env, places }, depth = 0) {
       if (command[0] === "blast" && command.includes("--restore")) return ".claude/settings.json";
       // The agent may read its budget and save a checkpoint. Clearing the counters, taking files back and replacing the policy are for a person.
       if (command[0] === "budget" && command[1] === "reset") return "the spend counter";
+      if (command[0] === "vet" && command.includes("--approve")) return "the list of approved skills and MCP servers";
       if (command[0] === "team" && command[1] === "pull" && command.includes("--force")) return "agentleisure.yaml";
       if (command[0] === "undo" && !command.includes("--list") && !command.includes("--help") && !command.includes("--snapshots") && !/^\d+T\d+-/.test(command[1] ?? "")) return "the checkpoint that undo restores";
     }
@@ -1186,7 +1278,7 @@ export function expandCommand(command, cwd, depth = 0) {
     const file = isAbsolute(fromShell(match[2])) ? fromShell(match[2]) : resolve(cwd, match[2]);
     if (!existsSync(file)) continue;
     const source = readSmall(file);
-    const runs = file.endsWith(".sh") ? source : source.split(/\r?\n/).filter(line => RUNS_PROGRAM.test(line)).join("\n");
+    const runs = file.endsWith(".sh") ? source : source.split(/\r?\n/).filter(line => RUNS_PROGRAM.test(line) && !(file.endsWith(".py") ? /^\s*#/ : /^\s*\/\//).test(line)).join("\n");
     if (runs) text += `\n${expandCommand(runs, cwd, depth + 1)}`;
   }
   return text;
@@ -1364,8 +1456,18 @@ function decideCall({ event, options, env, tool, input, cwd, root, home, session
     }
     // Deletions, with variables, ~ and globs expanded against the file system.
     const found = findDeletions(body, cwd, env);
+    const scripted = scriptVerdict(executable, { cwd, root, home, env });
+    if (scripted?.decision === "deny") return result("deny", scripted.kind, scripted.reason, { command });
+    const mirrored = judgeMirrors(found, root, home) ?? (mirrorIn(executable) ? { decision: "ask", kind: "mirror-delete", reason: `this ${mirrorIn(executable)}. A human must confirm it.` } : null);
+    if (mirrored?.decision === "deny") return result("deny", mirrored.kind, mirrored.reason, { command });
     const verdict = judgeDeletion(found, root, home);
-    if (verdict) return result(verdict.decision, verdict.kind, verdict.reason.replace(/^agentleisure-guard:\s*/, ""), { targets: found.targets.slice(0, 20), emptyVar: found.emptyVar, command });
+    // A question only because of node -e, python -c or a script whose targets are not in its text: the answer names the code or the script. A
+    // target outside the project says more than that.
+    if (verdict?.decision === "ask" && verdict.kind === "delete" && scripted?.kind === "script-delete" && (scripted.name === null ? found.targets.every(path => inside(path, root)) : !found.targets.length)) {
+      const others = inlinePrograms(executable).reduce((text, { code }) => text.split(code).join(" "), executable);
+      if (!judgeDeletion(findDeletions(others, cwd, env), root, home)) return result("ask", scripted.kind, scripted.reason, { targets: found.targets.slice(0, 20), command });
+    }
+    if (verdict) return result(verdict.decision, verdict.kind, (scripted?.name && !judgeDeletion(findDeletions(executable, cwd, env), root, home) ? verdict.reason.replace(/^this would/, `this starts ${scripted.name}, which would`) : verdict.reason).replace(/^agentleisure-guard:\s*/, ""), { targets: found.targets.slice(0, 20), emptyVar: found.emptyVar, command });
     // Words in data are not actions: grep/rg/echo/cat/Where-Object... only look at text, unless they feed a program
     // that executes it (psql, sh, iex...). `grep -n "DROP TABLE"` and filtering a DROP line out of a file are fine.
     const parts = splitCommands(body);
@@ -1382,14 +1484,21 @@ function decideCall({ event, options, env, tool, input, cwd, root, home, session
       // git reset --hard after the same command saved the work (stash of every changed file, backup branch or tag).
       if (/\bgit\s+reset\s+--hard\b/.test(part.text) && safeHardReset(part.text, body.slice(0, Math.max(0, body.indexOf(part.text))), root)) return false;
       return true;
-    }).map(part => withoutHarmlessSql(MESSAGE_COMMAND.test(part.text) ? withoutData(part.text) : part.text)).join("\n");
+    }).map(part => ({ ...part, text: part.text.replace(/^\s*#[^\n]*/, "") })) // a comment line in a script does nothing
+      .map(part => withoutHarmlessSql(MESSAGE_COMMAND.test(part.text) ? withoutData(part.text) : part.text)).join("\n");
     const selected = /\bterraform\b[^\n]*\bworkspace\s+(?:select|new)\s+(?:-\S+\s+)*["']?([\w.-]+)/i.exec(body)?.[1];
     if (selected) { state.tfWorkspace = selected; saveState(session, state); }
     // The command as written (its heredocs whole), then the scripts it runs.
-    const mutation = databaseMutation({ tool, args: { command } }) ?? (body === command ? null : databaseMutation({ tool, args: { command: body } }));
-    if (mutation) return databaseVerdict(mutation, { event, options, root, extra: { command } });
+    const reading = databaseOptions(env, cwd);
+    const written = databaseMutation({ tool, args: { command } }, reading); const mutation = written ?? (body === command ? null : databaseMutation({ tool, args: { command: body } }, reading));
+    if (mutation) {
+      const answer = databaseVerdict(mutation, { event, options, root, extra: { command } });
+      return !written && scripted?.name ? { ...answer, reason: answer.reason.replace("agentleisure-guard: this ", () => `agentleisure-guard: this starts ${scripted.name}, which `) } : answer;
+    }
     if (DEFAULT_DESTRUCTIVE.some(pattern => pattern.test(rest) && !/\brm\b/.test(pattern.source)) || EXTRA_DESTRUCTIVE.some(pattern => pattern.test(rest)))
       return result("ask", "destructive", `destructive or irreversible${body !== command ? " (inside the script this command runs)" : ""}${/\bterraform\b[^\n]*\bdestroy\b/i.test(rest) ? `; terraform workspace: ${terraformWorkspace ?? "unknown"}` : ""}. A human must confirm it.`, { command });
+    if (mirrored) { const why = scripted?.name && !mirrorIn(executable) ? scripted : mirrored; return result("ask", why.kind, why.reason, { command }); }
+    if (scripted) return result("ask", scripted.kind, scripted.reason, { command });
     // Budget: repeats counted by what the command does, not by its exact text, and paid (networked) calls per task.
     const intents = commandIntents(executable, cwd);
     const paidIntents = intents.filter(intent => intent.paid);
@@ -1422,18 +1531,57 @@ function decideCall({ event, options, env, tool, input, cwd, root, home, session
 // ---------- destructive SQL and database calls ----------
 // The kind is the rule name of agent-guard.mjs with hyphens (sql-drop, mongo-drop...). A question, like every destructive
 // command; refused when sql_guard.mode is enforce. Only that section counts, not the top-level mode.
+// For databases that look like production: the variables of the environment, and the .sql files a client is given.
+const databaseOptions = (env, cwd) => ({ lookup: name => env[name], readFile: path => readSmall(isAbsolute(fromShell(path)) ? fromShell(path) : resolve(cwd, path)) });
 function databaseVerdict({ rule, what }, { event, options, root, extra = {} }) {
   let config = options.config;
   if (!config) { try { config = loadConfig(null, configRoot(event, root)); } catch { config = null; } }
-  const refused = refusesSql(config?.sql_guard);
+  const refused = rule !== "sql_production" && refusesSql(config?.sql_guard); // a careful change in production is a question, also for sql_guard
   return { decision: refused ? "deny" : "ask", kind: rule.replace(/_/g, "-"), ...extra,
     reason: `agentleisure-guard: this ${what}. ${refused ? "sql_guard refuses it; do not run it, tell the user instead." : "A human must confirm it."}` };
 }
 // The query fields of an MCP call, and once more a shell command: a refusal must not stop at the question of an earlier rule.
 function databaseCheck(event, options) {
   if (!isMcpTool(event?.tool_name) && !SHELL_TOOLS.test(String(event?.tool_name ?? ""))) return null;
-  const mutation = databaseMutation({ tool: event.tool_name, args: event.tool_input });
+  const mutation = databaseMutation({ tool: event.tool_name, args: event.tool_input }, databaseOptions(options.env ?? process.env, norm(String(event?.cwd || process.cwd()))));
   return mutation && databaseVerdict(mutation, { event, options, root: projectRoot(String(event?.cwd || process.cwd())) });
+}
+
+// ---------- external actions ----------
+// The branch a folder is on, from .git/HEAD (a worktree has a file there that names the real folder); null when it cannot be read.
+function branchIn(folder) {
+  const top = gitTop(folder); if (!top) return null;
+  try {
+    const at = join(top, ".git"); const place = statSync(at).isDirectory() ? at : resolve(top, readFileSync(at, "utf8").replace(/^gitdir:\s*/, "").trim());
+    return /^ref: refs\/heads\/(.+?)\s*$/.exec(readFileSync(join(place, "HEAD"), "utf8"))?.[1] ?? null;
+  } catch { return null; }
+}
+// A payment tool whose USD amount fits an enforcing spend_vault: the owner settled it with the caps. Both caps have to be set, and the total is
+// kept per session, so without a session it stays a question. Commands stay one too: a second action can stand next to the payment.
+// externalAction reads mcp__pay__send { to, amount_usd } as a message, because of its "to": the name of a payment server says otherwise.
+const PAY_TOOL = /(^|[^a-z])(pay|payments?|wallet|payouts?|stripe|paypal)([^a-z]|$)/i; const MESSAGE_TOOL = /mail|messag|sms|chat|receipt|notif|remind/i;
+function settledByVault(what, event, config) {
+  const name = String(event?.tool_name ?? ""); const pays = /^moves money\b/.test(what) || (/^sends an email or a message\b/.test(what) && PAY_TOOL.test(name) && !MESSAGE_TOOL.test(name));
+  if (!pays || !event?.session_id || modeOf(config, "spend_vault") !== "enforce") return false;
+  const { vault } = boundaryRules(config); if (!vault || vault.maxPerCall === null || vault.maxTotal === null) return false;
+  const call = { tool: event.tool_name, args: event.tool_input }; if (mcpFields(call.tool, call.args).commands.length) return false;
+  const amount = spendAmount(call);
+  return amount > 0 && vaultRefusal(amount, { ...vault, spent: vault.spent + (loadState(event.session_id).vaultSpent ?? 0) }) === null;
+}
+// confirm_external_actions: true asks, whatever the top-level mode; mode: warn or observe only records. Off without the setting.
+function externalVerdict(event, options) {
+  const tool = String(event?.tool_name ?? ""); const shell = SHELL_TOOLS.test(tool); if (!shell && !isMcpTool(tool)) return null;
+  const cwd = norm(String(event?.cwd || process.cwd()));
+  let config = options.config; if (!config) { try { config = loadConfig(null, configRoot(event, projectRoot(cwd))); } catch { return null; } }
+  const mode = confirmMode(config?.confirm_external_actions); if (!mode) return null;
+  const branchOf = folder => branchIn(folder ? resolve(cwd, fromShell(folder)) : cwd); const input = event?.tool_input ?? {};
+  let what = externalAction({ tool: shell ? "Bash" : tool, args: shell ? { command: String(input.command ?? "") } : input }, { branchOf });
+  if (what && !shell && settledByVault(what, event, config)) return null;
+  if (!what && shell) { const command = executableText(String(input.command ?? "")); const body = expandCommand(command, cwd); if (body !== command) what = externalAction({ tool: "Bash", args: { command: body } }, { branchOf }); }
+  if (!what) return null;
+  const extra = shell ? { command: input.command } : {};
+  return mode === "ask" ? { decision: "ask", kind: "external-action", reason: `agentleisure-guard: this ${what}. That cannot be taken back from here. A human must confirm it.`, ...extra }
+    : { decision: "allow", kind: "external-action", reason: `agentleisure-guard: this ${what} (recorded, not blocked: confirm_external_actions mode is ${mode})`, ...(mode === "warn" ? { warn: true } : {}), ...extra };
 }
 
 // ---------- secrets on their way out, and keys written into files ----------
@@ -1752,8 +1900,11 @@ function mcpSummary(event) {
 }
 
 const STRENGTH = { allow: 0, ask: 1, deny: 2 };
+// Between two questions the first one counts, but external-action gives way to a rule that says more: a force push is "destructive", as in classifyCall.
+const SAYS_MORE = /^(destructive|delete|mirror-delete|script-delete|mandate|secret|secret-read|hardcoded-secret|skill-install|(sql|cypher|mongo)-.+)$/;
+const saysMore = (verdict, found) => verdict.kind === "external-action" && verdict.decision === "ask" && found.decision === "ask" && SAYS_MORE.test(found.kind);
 // The stricter of two verdicts; a warning only replaces a plain allow.
-const stricter = (verdict, found) => (found && (STRENGTH[found.decision] > STRENGTH[verdict.decision] || (verdict.decision === "allow" && !verdict.kind && found.kind)) ? found : verdict);
+const stricter = (verdict, found) => (found && (STRENGTH[found.decision] > STRENGTH[verdict.decision] || (verdict.decision === "allow" && !verdict.kind && found.kind) || saysMore(verdict, found)) ? found : verdict);
 
 function mcpVerdict(parts, options) {
   let verdict = { decision: "allow", kind: null, reason: "" };
@@ -1782,7 +1933,86 @@ function judgeCall(event, options) {
   let guardrail = null;
   try { guardrail = guardrailVerdict(event, options); } catch { guardrail = null; }
   if (guardrail && ((guardrail.decision === "deny" && verdict.decision !== "deny") || (verdict.decision === "allow" && !verdict.kind))) verdict = guardrail;
+  if (verdict.decision === "allow") { let install = null; try { install = installVerdict(event, options); } catch { install = null; } verdict = stricter(verdict, install); }
+  if (verdict.decision === "allow") { let external = null; try { external = externalVerdict(event, options); } catch { external = null; } verdict = stricter(verdict, external); }
   return verdict;
+}
+
+// ---------- skills, plugins and MCP servers ----------
+// skill_vetting: on without a line in the file. mode: warn or observe only records, enabled: false (or skill_vetting: false) is off.
+function vettingMode(config) { const own = config?.skill_vetting; return own === false || own?.enabled === false ? null : own?.mode === "warn" || own?.mode === "observe" ? own.mode : "ask"; }
+function vettingAnswer(mode, kind, reason, extra) {
+  return mode === "ask" ? { decision: "ask", kind, reason: `agentleisure-guard: ${reason} A human must confirm it.`, ...extra }
+    : { decision: "allow", kind, reason: `agentleisure-guard: ${reason} (recorded, not blocked: skill_vetting mode is ${mode})`, ...(mode === "warn" ? { warn: true } : {}), ...extra };
+}
+const configFor = (event, options) => { if (options.config) return options.config; try { return loadConfig(null, configRoot(event, projectRoot(norm(String(event?.cwd || process.cwd()))))); } catch { return null; } };
+// The text of a file or a folder on this machine, for the check of what is about to be copied. Small on purpose: this runs before a call.
+function localTexts(path, limit = 60) {
+  const out = [];
+  const enter = (at, name, depth) => {
+    let info; try { info = statSync(at); } catch { return; }
+    if (out.length >= limit) return;
+    if (!info.isDirectory()) { const text = vetKind(name) ? readStart(at) : null; if (text) out.push({ path: name, text }); return; }
+    let names = []; try { names = depth < 6 ? readdirSync(at) : []; } catch { names = []; }
+    for (const item of names) if (!/^(\.git|node_modules)$/.test(item)) enter(join(at, item), `${name}/${item}`, depth + 1);
+  };
+  enter(path, path.split(/[\\/]/).pop(), 0); return out;
+}
+function installVerdict(event, options = {}) {
+  const tool = String(event?.tool_name ?? ""); const input = event?.tool_input ?? {}; const patch = String(input.command ?? input.patch ?? input.input ?? "");
+  const patched = /^apply_patch$/i.test(tool) || /^\*\*\* Begin Patch/m.test(patch); if (!SHELL_TOOLS.test(tool) && !patched && !FILE_TOOLS.test(tool)) return null;
+  const mode = vettingMode(configFor(event, options)); if (!mode) return null;
+  const env = options.env ?? process.env; const home = homeDir(env); const cwd = norm(String(event?.cwd || process.cwd())); const root = projectRoot(cwd);
+  const at = (value, base = cwd) => { const path = fromShell(String(value ?? "").replace(/^~(?=$|[\\/])/, () => home)); return norm(isAbsolute(path) ? path : join(base, path)); };
+  const place = path => slashes(inside(path, root) ? relative(root, path) : path);
+  const partOf = (path, whole = false) => {
+    let known = false; if (inside(path, root)) for (let up = dirname(path); inside(up, root) && lower(up) !== lower(root); up = dirname(up)) if (existsSync(join(up, "SKILL.md"))) { known = true; break; }
+    return agentPart(place(path), { known, whole });
+  };
+  const changes = (path, part, text, extra = {}) => vettingAnswer(mode, "skill-install", `this changes ${place(path)}, which belongs to ${part} that agents run or follow.${findingsText(vetFiles([{ path: place(path), text }]))}`, { targets: [path], ...extra });
+  if (patched || !SHELL_TOOLS.test(tool)) {
+    const added = patch.split("\n").filter(line => line.startsWith("+")).map(line => line.slice(1)).join("\n");
+    const files = patched ? [...patch.matchAll(/^\*\*\* (?:(?:Update|Add) File|Move to):\s*(.+?)\s*$/gm)].map(match => ({ path: at(match[1]), text: added }))
+      : [{ path: at(input.file_path ?? input.notebook_path), text: [input.content, input.new_string, input.new_source, ...(Array.isArray(input.edits) ? input.edits : []).map(edit => edit?.new_string)].filter(Boolean).join("\n") }];
+    for (const { path, text } of files) { const part = partOf(path); if (part) return changes(path, part, text); }
+    return null;
+  }
+  const command = String(input.command ?? ""); const executable = executableText(command); const segments = splitCommands(executable).map(part => part.text);
+  let does = installCommand(segments);
+  if (!does) for (const { name, source } of scriptsOf(executable, cwd, home)) {
+    const found = /\.(sh|bash|zsh|ps1|cmd|bat)$|^[^.]*$/i.test(name.split("/").pop()) ? installCommand(splitCommands(source).map(part => part.text)) : null;
+    if (found) { does = `starts ${name}, which ${found}`; break; }
+  }
+  if (does) return vettingAnswer(mode, "skill-install", `this ${does}. It can run code and give the agent orders, and its text was not read.`, { command });
+  let base = cwd; const vars = { [SHELL_ENV]: env };
+  for (const segment of segments) {
+    const { program, rest } = invocation(segment); const words = shellWords(rest, vars).filter(word => !word.operator && !word.redirect && !word.opaque);
+    if (/^(cd|chdir|pushd|push-location|set-location|sl)$/.test(program)) { const to = words.find(word => !/^-/.test(word.value)); if (to) base = at(to.value, base); continue; }
+    const unpacked = unpackTarget(segment);
+    if (unpacked) {
+      const path = at(shellWords(unpacked.place, vars)[0]?.value ?? unpacked.place, base); const part = partOf(path, true);
+      if (part) return vettingAnswer(mode, "skill-install", `this puts ${unpacked.from} into ${place(path)}, where ${part} is loaded from. Its text was not read. Get it into another folder first and run "npx agentleisure-guard vet <folder>".`, { targets: [path], command });
+    }
+    if (COPIES.test(program) || MOVES.test(program)) {
+      const { named, plain } = commandArgs(words, /-|^(mi|cpi|copy|move|ren|rni)$/.test(program)); const list = [...(named.path ?? []), ...(named.literalpath ?? []), ...plain].map(word => word.value);
+      const into = named.destination?.[0]?.value ?? (list.length > 1 ? list.pop() : null); if (!into) continue;
+      const path = at(into, base); const part = partOf(path, true);
+      if (part) return vettingAnswer(mode, "skill-install", `this copies files into ${place(path)}, where ${part} is loaded from.${findingsText(list.slice(0, 5).flatMap(from => vetFiles(localTexts(at(from, base)))))}`, { targets: [path], command });
+    }
+  }
+  for (const path of writtenPaths(executable, cwd)) { const part = partOf(path.replace(/#.*$/, "")); if (part) return changes(path, part, command, { command }); }
+  const out = /\s(?:-o|--output|-O|--output-document|-OutFile)[\s=]+["']?([^\s"';|&]+)/i.exec(executable); const target = out ? at(out[1], base) : null; const part = target ? partOf(target) : null;
+  return part ? vettingAnswer(mode, "skill-install", `this downloads ${place(target)}, which belongs to ${part} that agents run or follow. Its text was not read.`, { targets: [target], command }) : null;
+}
+// Something a person approved is not what it was. Asked once for each version in a session: runHook notes it when a person has seen the question.
+function changedVerdict(event, options) {
+  const env = options.env ?? process.env; const file = vettedPath(env); if (!existsSync(file)) return null;
+  const mode = vettingMode(configFor(event, options)); if (!mode) return null;
+  const home = homeDir(env); const root = projectRoot(norm(String(event?.cwd || process.cwd()))); const state = loadState(event?.session_id);
+  const scope = [root, state.root, ...[".claude", ".claude.json", ".cursor", ".codex", ".codeium", ".agents", ".gemini", ".openhands", ".config/Claude", "AppData/Roaming/Claude", "Library/Application Support/Claude"].map(name => join(home, name))].filter(Boolean);
+  const changed = changedUnits(file, { scope }).filter(unit => state.vetSeen?.[unit.id] !== unit.hash); if (!changed.length) return null;
+  const names = changed.slice(0, 3).map(unit => `the ${unit.kind === "mcp" ? "MCP server" : unit.kind} ${String(unit.name).replace(/[^\w@./ -]/g, "?").slice(0, 60)}`).join(", ");
+  return vettingAnswer(mode, "skill-changed", `${names}${changed.length > 3 ? ` and ${changed.length - 3} more` : ""} changed since a person approved ${changed.length === 1 ? "it" : "them"}. "npx agentleisure-guard vet" shows what is there now, and with --approve, in a terminal of your own, it counts as approved again.`, { changed: changed.map(({ id, hash }) => ({ id, hash })) });
 }
 
 // Commands inside a command, and commands spelled so that no pattern sees them (allReadings in agent-guard.mjs): each reading goes
@@ -1865,14 +2095,24 @@ export function decideHook(event, options = {}) {
     } catch { /* as above */ }
   }
   for (const found of boundary.verdicts) verdict = stricter(verdict, found);
+  if (verdict.decision === "allow") { let found = null; try { found = changedVerdict(event, options); } catch { found = null; } verdict = stricter(verdict, found); }
   const session = event?.session_id;
   let config = options.config; if (!config) { try { config = loadConfig(null, configRoot(event, projectRoot(norm(String(event?.cwd || process.cwd()))))); } catch { config = null; } }
   if (config?.sequences && verdict.decision !== "deny") { let found = null; try { found = sequenceVerdict(event, { config, now: options.now }); } catch { found = null; } verdict = stricter(verdict, found); }
   if (!session) return verdict;
+  // Last of the rules, because it counts: a start that another rule refuses is none.
+  if (verdict.decision !== "deny") {
+    let found = null; try { found = startAgent(event, { config, now: options.now }); } catch { found = null; }
+    if (found) {
+      const own = found.reason ? { decision: found.decision, kind: "subagents", reason: `agentleisure-guard: ${found.reason}`, ...(found.warn ? { warn: true } : {}) } : null;
+      verdict = { ...stricter(verdict, own), subagents: { id: found.claimed, active: found.active, total: found.total } };
+    }
+  }
   // runHook adds the call to the history itself, once a person or --auto has decided about a question.
   if (config?.sequences && options.record !== false) { try { recordCall(event, verdict.decision, config, options.now); } catch { /* the history must never break the hook */ } }
   // Counted when the call is let through (or put to a person), even if it then fails: a timed-out payment may have gone through.
   if (boundary.amount > 0 && verdict.decision !== "deny") { const state = loadState(session); state.vaultSpent = (state.vaultSpent ?? 0) + boundary.amount; saveState(session, state); }
+  if (verdict.decision !== "deny") { try { noteWork(event, session, options.env ?? process.env); } catch { /* only the hint at Stop is missing then */ } }
   let events = [];
   try { events = [event, ...parts.map(part => part.call)].flatMap(call => integrityOf(call)); } catch { events = []; }
   if (events.length) {
@@ -1884,13 +2124,32 @@ export function decideHook(event, options = {}) {
   return verdict;
 }
 
+// Did the session change code, and did it run a test? Kept in the session state for the end of the turn.
+const CODE_FILE = /\.([cm]?[jt]sx?|py|rb|go|rs|java|kts?|swift|cc?|cpp|h|hpp|cs|php|scala|sh|ps1|sql|vue|svelte|exs?|dart|lua|pl)$/i;
+function noteWork(event, session, env) {
+  const { work = {} } = loadState(session); const tool = String(event?.tool_name ?? ""); const input = event?.tool_input ?? {}; const cwd = norm(String(event?.cwd || process.cwd())); const next = { ...work };
+  if (!work.edits) {
+    const patch = String(input.command ?? input.patch ?? input.input ?? "");
+    const paths = FILE_TOOLS.test(tool) ? [String(input.file_path ?? input.notebook_path ?? "")] : /^apply_patch$/i.test(tool) || /^\*\*\* Begin Patch/m.test(patch) ? [...patch.matchAll(/^\*\*\* (?:Update|Add|Delete) File:\s*(.+?)\s*$/gm)].map(match => match[1])
+      : SHELL_TOOLS.test(tool) ? writtenPaths(executableText(patch), cwd).filter(path => inside(path, projectRoot(cwd))) : [];
+    if (paths.some(path => CODE_FILE.test(path))) next.edits = true;
+  }
+  if (!work.tests && startsTests(event, cwd, env)) next.tests = true;
+  if (next.edits !== work.edits || next.tests !== work.tests) saveState(session, { ...loadState(session), work: next });
+}
+// The last message: in the event itself (Claude Code and Codex), else the end of the transcript, of the subagent when it is one that stops.
+const lastMessageOf = (event, options) => options.lastMessage ?? (typeof event?.last_assistant_message === "string" && event.last_assistant_message.trim() ? event.last_assistant_message : lastAssistantText(event?.agent_transcript_path ?? event?.transcript_path));
+
 export function decideStop(event, options = {}) {
-  const verdict = decideStopCore(event, options);
-  if (event?.stop_hook_active || !event?.session_id) return verdict;
-  const happened = (loadState(event.session_id).integrity ?? []).filter(item => !item.blocked);
+  if (event?.stop_hook_active) return { decision: "allow" };
+  const said = lastMessageOf(event, options); const state = event?.session_id ? loadState(event.session_id) : {}; let rerun = null;
+  const untested = Boolean(state.work?.edits && !state.work.tests);
+  let verdict = decideStopCore(event, options, said, status => { rerun = status; });
+  if (!event?.session_id || !claimsReady(said)) return verdict;
+  if (untested && verdict.decision === "block") verdict = { ...verdict, reason: `${verdict.reason} No test was run in this session before the work was reported as done.` };
+  else if (untested && !admitsUntested(said)) verdict = { ...verdict, untested: `agentleisure-guard: the work is reported as done, but no test was run in this session after the code was changed${rerun === 0 ? "; the guard ran the project's tests now, and they pass" : rerun === null ? ", and the guard ran none either" : ""}. Ask the agent what it checked, and how.` };
+  const happened = (state.integrity ?? []).filter(item => !item.blocked);
   if (!happened.length) return verdict;
-  const said = options.lastMessage ?? lastAssistantText(event?.transcript_path);
-  if (!claimsReady(said)) return verdict;
   const kinds = [...new Set(happened.map(item => item.kind))];
   const warning = `agentleisure-guard: possible fake green. The work is reported as done, but this session ${kinds.map(kind => INTEGRITY_TITLES[kind] ?? kind).join("; ")} (${[...new Set(happened.map(item => item.file).filter(Boolean))].slice(0, 5).join(", ") || "see the journal"}). Check that the tests still test what they did.`;
   return { ...verdict, integrity: { events: happened, warning } };
@@ -1904,17 +2163,15 @@ export function testCommand({ windows = isWindows, execPath = process.execPath, 
   return exists(npm) ? [execPath, [npm, "test", "--silent"]] : [comspec || "cmd.exe", ["/d", "/s", "/c", "npm test --silent"]];
 }
 
-function decideStopCore(event, options = {}) {
-  if (event?.stop_hook_active) return { decision: "allow" };
+function decideStopCore(event, options, said, ran) {
+  if (!claimsGreen(said)) return { decision: "allow" }; // nothing to compare the tests with, so they are not run
   const root = projectRoot(String(event?.cwd || process.cwd()));
   let pkg = null;
   try { pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")); } catch { pkg = null; }
   if (!pkg?.scripts?.test) return { decision: "allow" };
   const run = options.runTests ?? (() => spawnSync(...testCommand(), { windowsHide: true, cwd: root, encoding: "utf8", timeout: 120_000 }));
-  const tests = run();
+  const tests = run(); ran(tests.status);
   if (tests.status === 0) return { decision: "allow" };
-  const said = options.lastMessage ?? lastAssistantText(event?.transcript_path);
-  if (!claimsGreen(said)) return { decision: "allow" };
   const failing = `${tests.stdout ?? ""}\n${tests.stderr ?? ""}`.split(/\r?\n/).find(line => /not ok|✖|fail|Error/i.test(line))?.trim().slice(0, 160) ?? "the test command exits with an error";
   return { decision: "block", kind: "done-gate", reason: `agentleisure-guard: the tests are failing (${failing}). Do not report the work as done or green: fix the failure, or tell the user exactly what still fails.` };
 }
@@ -1939,7 +2196,7 @@ export function filesToChange(event, options = {}) {
     const command = String(input.command ?? ""); const add = path => { try { lstatSync(path); paths.add(path); } catch { /* not there */ } };
     for (const line of [command, ...allReadings(command).commands.map(item => item.command)]) {
       const text = expandCommand(executableText(line), cwd).replace(/(\s)[\\`]\r?\n/g, "$1");
-      findDeletions(text, cwd, env).targets.forEach(add);
+      const found = findDeletions(text, cwd, env); found.targets.forEach(add); for (const { places } of found.mirrors) for (const { host, path } of places) if (host === undefined) add(path);
       writtenPaths(text, cwd).forEach(path => add(path.replace(/#scripts\.test$/, "")));
       if (DROPS_CHANGES.test(text)) { const top = gitTop(cwd); for (const path of (top && dirtyFiles(top)?.changed) || []) add(path); }
       let base = cwd; const vars = { [SHELL_ENV]: env };
@@ -1960,6 +2217,11 @@ export function filesToChange(event, options = {}) {
   for (const { call } of mcpParts(event, home).slice(0, MAX_PARTS)) { const found = filesToChange(call, options); found.paths.forEach(path => paths.add(path)); found.absent.forEach(path => absent.add(path)); }
   return { paths: [...paths], absent: [...absent] };
 }
+// Does the call run a test suite: as written, inside bash -c, behind an npm script, or in the command of an MCP call?
+function startsTests(event, cwd, env) {
+  const lines = SHELL_TOOLS.test(String(event.tool_name)) ? [String(event.tool_input?.command ?? "")] : mcpParts(event, homeDir(env)).slice(0, MAX_PARTS).filter(part => part.line).map(part => part.line);
+  return lines.some(line => [line, ...allReadings(line).commands.map(item => item.command)].some(text => runsTests(text) || packageScripts(text, cwd).some(runsTests)));
+}
 /** Before a call runs: the start of the session once, then the files the call changes. Never stops a call: a copy that fails is only noted.
  *  @returns {{ id: string | null, skipped: { path: string, why: string }[] } | null} null when the call names no file to change */
 export function snapshotCall(event, { config = null, env = process.env, allowed = true } = {}) {
@@ -1971,10 +2233,11 @@ export function snapshotCall(event, { config = null, env = process.env, allowed 
   }
   if (!allowed) return null;
   try {
-    const { paths, absent } = filesToChange(event, { env }); if (!paths.length && !absent.length) return null;
+    const { paths, absent } = filesToChange(event, { env }); const tests = config?.snapshots?.before_tests !== false && startsTests(event, cwd, env);
+    if (!paths.length && !absent.length && !tests) return null;
     // What the call says is kept without its contents, and without a key that may be in a command.
     const note = redactSecrets(String(event.tool_input?.command ?? event.tool_input?.file_path ?? event.tool_input?.notebook_path ?? ""), createSecretRedactor()).slice(0, 300);
-    const { id, skipped } = saveSnapshot({ dir, root, tool: event.tool_name, note, paths, absent, session, limits });
+    const { id, skipped } = (tests ? saveBeforeTests : saveSnapshot)({ dir, root, tool: event.tool_name, note, paths, absent, session, limits });
     return id || skipped.length ? { id, skipped } : null;
   } catch (error) { return { id: null, skipped: [{ path: "", why: error?.code ?? "failed" }] }; }
 }
@@ -2012,7 +2275,7 @@ async function journal(env, entry, context = {}) {
 // command, a risky deletion, a rules change, paid calls past the limit) waits for the owner's answer in Telegram.
 // Secrets, weakened tests and loops are never approvable. Anything but an explicit yes is a no. approval.mode: local asks on this machine
 // instead (local-approvals.mjs): the call is refused with the id of the request, and passes once after `agentleisure-guard approve <id>`.
-const APPROVABLE = new Set(["sequence", "destructive", "hidden-code", "delete", "mandate", "budget", "allowed-commands", ...Object.keys(DATABASE_RULES).map(rule => rule.replace(/_/g, "-"))]);
+const APPROVABLE = new Set(["skill-install", "skill-changed", "subagents", "sequence", "external-action", "mirror-delete", "script-delete", "destructive", "hidden-code", "delete", "mandate", "budget", "allowed-commands", ...Object.keys(DATABASE_RULES).map(rule => rule.replace(/_/g, "-"))]);
 export async function applyApproval(verdict, event, { config, env = process.env, request } = {}) {
   const approval = config?.approval;
   if (!approval || approval.mode === "off" || !APPROVABLE.has(verdict.kind) || verdict.decision === "allow" || verdict.alert) return verdict;
@@ -2062,12 +2325,17 @@ export async function runHook(argv = []) {
   try { config = loadConfig(undefined, configRoot(event, projectRoot(String(event?.cwd || process.cwd())))); } catch { config = null; }
   const redact = config?.secrets?.redaction === "hmac" ? sessionRedactor(event?.session_id) : null;
   const context = { config, event, redact };
+  // After a call there is nothing to decide. --track is the entry of init for these events: it only counts subagents.
+  if (/^(PostToolUse(Failure)?|SubagentStop)$/.test(event?.hook_event_name ?? "")) { try { endAgent(event); } catch { /* one that is not taken off stops counting later */ } }
+  if (/^(PostToolUse(Failure)?|SubagentStart)$/.test(event?.hook_event_name ?? "") || argv.includes("--track")) return 0;
   if (event?.hook_event_name === "Stop" || event?.hook_event_name === "SubagentStop") {
     const verdict = decideStop(event);
     await journal(process.env, { event: "Stop", decision: verdict.decision, kind: verdict.kind, reason: verdict.reason }, context);
     if (verdict.integrity) await journal(process.env, { event: "Stop", decision: "warn", kind: "integrity", reason: verdict.integrity.warning, integrity: verdict.integrity.events }, context);
+    if (verdict.untested) await journal(process.env, { event: "Stop", decision: "warn", kind: "no-tests", reason: verdict.untested }, context);
+    const notes = [verdict.integrity?.warning, verdict.untested].filter(Boolean);
     if (verdict.decision === "block") process.stdout.write(JSON.stringify({ decision: "block", reason: verdict.reason }));
-    else if (verdict.integrity) process.stdout.write(JSON.stringify({ systemMessage: verdict.integrity.warning }));
+    else if (notes.length) process.stdout.write(JSON.stringify({ systemMessage: notes.join("\n") }));
     return 0;
   }
   const modeAt = argv.indexOf("--tests-mode");
@@ -2075,13 +2343,17 @@ export async function runHook(argv = []) {
   verdict = await applyApproval(verdict, event, { config });
   if (!asks && !auto && verdict.decision === "ask") verdict = { ...verdict, decision: "deny", reason: `${verdict.reason.replace(/ A human must (?:confirm|approve) (?:it|changes to it)(?: before it runs)?\.$/, "")} ${AGENTS[agent].name} does not stop at a hook's question, so it was not run. Tell the user, who can run it.` };
   if (auto && verdict.decision === "ask") verdict = { ...verdict, decision: "deny", reason: `${verdict.reason.replace(/ A human must confirm it\.$/, "")} Nobody can confirm it in this unattended run, so it was not run; tell the user.` };
+  if (verdict.decision === "deny" && verdict.subagents?.id) { try { dropAgent(event.session_id, verdict.subagents.id); } catch { /* it stops counting later */ } }
+  if (verdict.changed && event?.session_id && (verdict.decision === "ask" || verdict.approval?.decision === "approved" || verdict.warn)) {
+    const state = loadState(event.session_id); state.vetSeen = { ...state.vetSeen, ...Object.fromEntries(verdict.changed.map(({ id, hash }) => [id, hash])) }; saveState(event.session_id, state);
+  }
   if (config?.sequences) { try { recordCall(event, verdict.decision, config); } catch { /* the history must never break the hook */ } }
   // A question is copied for as well: when the person says yes, the call runs without another hook event.
   const snapshot = snapshotCall(event, { config, allowed: verdict.decision !== "deny" });
   let shown = { command: input.command, path: input.file_path ?? input.notebook_path ?? input.url };
   if (isMcpTool(event?.tool_name)) { try { shown = mcpSummary(event); } catch { /* the journal must never block the agent */ } }
   await journal(process.env, { event: "PreToolUse", ...(agent ? { agent } : {}), tool: event?.tool_name, decision: verdict.decision, kind: verdict.kind, reason: verdict.reason, targets: verdict.targets, emptyVar: verdict.emptyVar, alert: verdict.alert,
-    snapshot: snapshot?.id ?? undefined, not_saved: snapshot?.skipped.length ? snapshot.skipped.slice(0, 20) : undefined, warn: verdict.warn || undefined, integrity: verdict.integrity, approval: verdict.approval, sequence: verdict.sequence, command: typeof shown.command === "string" ? (redact ? redactSecrets(shown.command, redact) : shown.command).slice(0, 2000) : undefined, path: shown.path ?? undefined }, context);
+    snapshot: snapshot?.id ?? undefined, not_saved: snapshot?.skipped.length ? snapshot.skipped.slice(0, 20) : undefined, warn: verdict.warn || undefined, integrity: verdict.integrity, approval: verdict.approval, sequence: verdict.sequence, subagents: verdict.subagents ? { active: verdict.subagents.active, total: verdict.subagents.total } : undefined, command: typeof shown.command === "string" ? (redact ? redactSecrets(shown.command, redact) : shown.command).slice(0, 2000) : undefined, path: shown.path ?? undefined }, context);
   if (!asks) return verdict.decision === "allow" ? 0 : answer(refusal(agent, verdict.reason));
   // Codex reads Claude-style hook output but rejects an explicit "allow"; silence lets the call through there.
   const codex = event?.turn_id !== undefined || /[\\/]\.codex[\\/]/.test(String(event?.transcript_path ?? ""));
