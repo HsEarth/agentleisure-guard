@@ -597,6 +597,47 @@ A checkpoint saves every tracked file and every untracked file that git does not
 
 **What it leaves out.** Ignored files such as `node_modules` and most `.env` files, untracked credential files, untracked files over 50 MB, submodules and empty folders are neither saved nor changed. Anything outside the project, such as a database or a deployment, cannot be brought back. A push with `--mirror` would send the checkpoints along. For an agent, `undo` is a question to you.
 
+## Loss preview
+
+In 0.12.0 (unreleased). When the guard asks you about a call, or refuses it, the message also says what the call would cost, when that can be looked up quickly. Three messages from the tests, in small test projects:
+
+```text
+agentleisure-guard: destructive or irreversible. A human must confirm it.
+Loss preview: git reset: uncommitted changes in 1 file would be lost. Not reversible with git.
+Undo copy: yes, saved just now (without credential files and dependency folders).
+```
+
+```text
+agentleisure-guard: destructive or irreversible. A human must confirm it.
+Loss preview: git push main to origin/main: commits not counted (no local record of that remote branch). Force: rewrites the remote branch. Not reversible from here.
+```
+
+```text
+agentleisure-guard: This deletes every row of a table (DELETE with no WHERE that narrows it). A human must approve it before it runs. (rule: destructive). No approver is configured, so the call was not run. ...
+Loss preview: DELETE from users: no WHERE, so it removes every row. Rows not counted: the guard does not ask the database. Not reversible without a backup.
+```
+
+It covers deletes (`rm`, `Remove-Item`, `find -delete`, `git clean`, mirror copies: files, folders, and whether they are outside the project), `git push`, `reset --hard`, `checkout --` and `restore`, `npm publish` and common deployment commands, `DROP`, `TRUNCATE`, `DELETE` and `UPDATE`, and messages (the number of recipients). You see it in the question of the hook, in the refusals for Cursor, Codex, Windsurf and OpenHands, in local approvals, in Telegram, in the MCP gateway and in the local decision API. **It changes no decision**: the same calls are asked about and refused as without it.
+
+It is on by default. To switch it off, in `agentleisure.yaml`:
+
+```yaml
+loss_preview: false
+```
+
+**How it looks.** It never runs the command. It reads names and types of files, the name and version in `package.json`, and asks git with commands that only read. Counting stops at 5,000 entries or 50 ms ("5,000+ files and folders"), git gets 1.5 seconds in all. If anything fails or takes too long, you get the message without a preview.
+
+**What leaves your machine.** Nothing with the hook, local approvals and the decision API. A Telegram approval sends the preview to Telegram. When the MCP gateway asks through agentleisure.com (`AGENTLEISURE_KEY`, also for Slack and Discord), the first 150 characters of the preview are sent to agentleisure.com together with the call: counts, paths, table and branch names. Secrets the guard recognises are replaced first; other private names are not.
+
+**What it cannot tell.**
+
+- The numbers are an estimate from the moment of asking. Files can change before you answer.
+- Commits are counted against your last `git fetch`, not against the server.
+- It does not ask databases, registries or servers: no row counts, and no effects over the network.
+- No preview for paths with variables or command output, here-documents, SQL inside a file, network shares on Windows, and what a script does by itself. Then the message is the old one. No preview does not mean no loss.
+- "Undo checkpoint: yes" means that the project has one, not that it holds these exact files. "None" is about the moment of asking: the hook and the MCP gateway may still copy files right before an approved call runs.
+- A list or a channel counts as one recipient. The MCP gateway looks up relative paths from its own folder, which may not be the folder of the server.
+
 ## Gateway (preview): budgets and secrets between the agent and the model API
 
 ```bash
@@ -1021,7 +1062,7 @@ The gateway runs locally and checks every `tools/call` before the server sees it
 - **Undo**: before a call deletes, moves or overwrites local files, the gateway copies them to `~/.agentleisure/snapshots`. `agentleisure-guard undo` lists snapshots; `agentleisure-guard undo <id>` restores one, and the state it replaces is saved too. `--no-snapshot` turns it off.
 - **Journal**: `--journal` writes a hash-chained line per call, which you can verify at https://agentleisure.com/safety/journal.
 
-Arguments and results stay on your machine. Only the approval summary goes to AgentLeisure, and only when you set a key.
+Results stay on your machine. When you set `AGENTLEISURE_KEY`, a call that needs approval is sent to agentleisure.com: the tool, its arguments and a summary with the start of the [loss preview](#loss-preview). Without a key nothing is sent.
 
 **Project rules.** Commit `agentleisure.policy.json` and the gateway adds your rules on top of the built-in ones (they can only make it stricter):
 

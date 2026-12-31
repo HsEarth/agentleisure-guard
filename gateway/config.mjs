@@ -44,6 +44,8 @@ export const DEFAULTS = {
   // Changes to the guard's own files (hook config, agentleisure.yaml, the guard's code) always need a person, in every mode.
   // allow: paths the agent may change anyway, for example the source folder of a project that develops a hook.
   anti_tamper: { allow: [] },
+  // One to three lines under a question or a refusal: what the call would delete, push, overwrite or send (loss-preview.mjs). false: off.
+  loss_preview: true,
   // Copies the hook makes before a call changes files, for `undo --last`: at most this many and this much for one project, the oldest go first.
   // enabled: false (or snapshots: off) stops them. before_tests: the project is copied before a test run as well.
   snapshots: { enabled: true, max_count: 100, max_total_mb: 25, before_tests: true },

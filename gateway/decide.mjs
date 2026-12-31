@@ -2,7 +2,8 @@
 // hook: a framework asks before it runs a tool (adapters/python). The rules are those of `agentleisure-guard check` plus the sequence rules
 // over the calls of the same `session`. Nothing is sent anywhere; the journal gets a masked line.
 import { classifyCall, scanText } from "../agent-guard.mjs";
-import { approvalMinutes, approvalsDir, approveCommand, checkApproval, namesApprovals, usesLocalApproval, waitingText } from "../local-approvals.mjs";
+import { approvalMinutes, approvalsDir, approveCommand, callHash, checkApproval, listApprovals, namesApprovals, usesLocalApproval, waitingText } from "../local-approvals.mjs";
+import { previewFor, withPreview } from "../loss-preview.mjs";
 import { recordCall, sequenceVerdict } from "../sequences.mjs";
 import { modeOf } from "./config.mjs";
 
@@ -38,8 +39,12 @@ export function decideLocally({ tool, args = {}, session = null, cwd = process.c
 
   // A question goes to the owner of this machine when approval.mode is local. Secrets are never put to a vote.
   let approval; let again = false; const secret = verdict.rule === "secret_exfiltration" || verdict.rule === "hardcoded_secret";
-  if (verdict.decision === "ask" && usesLocalApproval(config) && !secret) {
-    const asked = checkApproval({ dir, tool, args, cwd, reason: verdict.reason, rule: verdict.rule, source: "decision API", session, minutes: approvalMinutes(config), now });
+  const vote = verdict.decision === "ask" && usesLocalApproval(config) && !secret;
+  // What the call would cost, looked up once: a client that waits may ask every second, and the request it waits for has the preview already.
+  const known = vote && listApprovals(dir, now).some(item => ["pending", "approved"].includes(item.state) && item.hash === callHash({ tool, args, cwd }));
+  const preview = verdict.decision === "allow" || known ? null : previewFor(verdict.rule, { tool, args, cwd }, { config, env });
+  if (vote) {
+    const asked = checkApproval({ dir, tool, args, cwd, reason: withPreview(verdict.reason, preview), rule: verdict.rule, source: "decision API", session, minutes: approvalMinutes(config), now });
     again = asked.decision === "pending" && asked.again === true;
     approval = { decision: asked.decision, id: asked.id, hash: asked.hash, by: "local" };
     if (asked.decision === "approved") verdict = { ...verdict, decision: "allow", reason: `${verdict.reason} Approved by the owner on this machine, for this call only.` };
@@ -52,7 +57,7 @@ export function decideLocally({ tool, args = {}, session = null, cwd = process.c
   const { decision, rule, reason, sequence, warn } = verdict;
   const text = typeof input.command === "string" ? input.command : scanText(args);
   return {
-    answer: { decision: decision === "ask" ? "review" : decision, rule: rule ?? null, reason, ...(sequence ? { sequence } : {}), ...(approval ? { approval } : {}), history: Boolean(session && config.sequences) },
+    answer: { decision: decision === "ask" ? "review" : decision, rule: rule ?? null, reason: decision === "allow" ? reason : withPreview(reason, preview), ...(sequence ? { sequence } : {}), ...(approval ? { approval } : {}), history: Boolean(session && config.sequences) },
     entry: again ? null : { part: "decide", event: "decide", session, cwd, tool, decision, kind: rule ?? null, reason, ...(warn ? { warn } : {}), ...(sequence ? { sequence } : {}), ...(approval ? { approval: { decision: approval.decision, id: approval.id, hash: approval.hash, by: approval.by } } : {}), command: text.slice(0, 2000) },
   };
 }

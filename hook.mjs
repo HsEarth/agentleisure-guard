@@ -61,6 +61,8 @@
 //  - sequences (sequences.mjs, opt-in):"after A, refuse or review B" over the calls of a session, such as reading .env and then curl.
 //  - local approvals (local-approvals.mjs, approval.mode: local): a question waits for `agentleisure-guard approve <id>` in a terminal of the
 //    owner. The agent's own calls that change that folder, name it in a command or run approve are refused, whatever the settings say.
+//  - loss preview (loss-preview.mjs, loss_preview: false switches it off): under a question or a refusal, what the call would delete, push,
+//    overwrite or send. It changes no decision.
 //  - commands in disguise (allReadings in agent-guard.mjs): bash -c, eval, python -c "os.system(...)", base64 into a shell, r''m, a=rm; $a.
 //    Each reading goes through all the rules above. Text that is decoded or downloaded and then run is a question (kind "hidden-code").
 import { appendFileSync, closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
@@ -75,6 +77,7 @@ import { admitsUntested, claimsGreen, claimsReady } from "./claims.mjs";
 import { MODES, loadConfig, modeOf } from "./gateway/config.mjs";
 import { gitTop, dirtyFiles, projectStore, saveBeforeTests, saveSessionStart, saveSnapshot, snapshotLimits } from "./hook-snapshots.mjs";
 import { approvalMinutes, approvalsDir, commandNamesApprovals, requestLocalApproval, usesLocalApproval, waitingText } from "./local-approvals.mjs";
+import { previewFor, withPreview } from "./loss-preview.mjs";
 import { recordCall, sequenceVerdict } from "./sequences.mjs";
 import { spendVerdict } from "./spend-killswitch.mjs";
 import { dropAgent, endAgent, startAgent } from "./subagents.mjs";
@@ -156,7 +159,7 @@ function mandateRel(root, home, path, places = null) {
 // it, the folder the session started in, and the home folder. Of GUARD_CODE only existing files count, so installing the
 // guard asks nothing.
 const GUARD_DIR = norm(dirname(fileURLToPath(import.meta.url))); // the package this hook runs from
-const GUARD_PARTS = ["hook.mjs", "agent-guard.mjs", "agents.mjs", "integrity.mjs", "claims.mjs", "cli.mjs", "spend-killswitch.mjs", "hook-snapshots.mjs", "local-approvals.mjs", "sequences.mjs", "subagents.mjs", "vet-core.mjs", "vet.mjs", "gateway/sequence-rules.mjs", "gateway/config.mjs", "gateway/presets.mjs", "gateway/approval.mjs", "gateway/journal.mjs"];
+const GUARD_PARTS = ["hook.mjs", "agent-guard.mjs", "agents.mjs", "integrity.mjs", "claims.mjs", "cli.mjs", "spend-killswitch.mjs", "hook-snapshots.mjs", "local-approvals.mjs", "loss-preview.mjs", "sequences.mjs", "subagents.mjs", "vet-core.mjs", "vet.mjs", "gateway/sequence-rules.mjs", "gateway/config.mjs", "gateway/presets.mjs", "gateway/approval.mjs", "gateway/journal.mjs"];
 const slashes = path => path.replace(/\\/g, "/");
 
 // The real location of a path that may not exist yet, so a link or a short 8.3 name does not hide a guard file.
@@ -2285,16 +2288,17 @@ export async function applyApproval(verdict, event, { config, env = process.env,
   const command = isMcpTool(event?.tool_name) ? `${event.tool_name} ${typeof input === "string" ? input : JSON.stringify(input)}`
     : typeof input.command === "string" ? input.command : `${event?.tool_name ?? "tool"} ${input.file_path ?? ""}`.trim();
   const cwd = String(event?.cwd || process.cwd());
+  const preview = previewFor(verdict.kind, { tool: event?.tool_name, args: input, cwd }, { config, env });
   if (usesLocalApproval(config)) {
     const dir = approvalsDir({ config, env, root: configRoot(event, projectRoot(cwd)) }); const wait = Number(approval.wait_seconds ?? 0);
-    const found = await requestLocalApproval({ dir, tool: event?.tool_name, args: input, cwd, reason: verdict.reason, rule: verdict.kind, source: "hook", session: event?.session_id ?? null, minutes: approvalMinutes(config), waitMs: Number.isFinite(wait) && wait > 0 ? Math.min(wait, 3600) * 1000 : 0 });
+    const found = await requestLocalApproval({ dir, tool: event?.tool_name, args: input, cwd, reason: withPreview(verdict.reason, preview), rule: verdict.kind, source: "hook", session: event?.session_id ?? null, minutes: approvalMinutes(config), waitMs: Number.isFinite(wait) && wait > 0 ? Math.min(wait, 3600) * 1000 : 0 });
     const asked = { decision: found.decision, id: found.id, hash: found.hash, by: "local" };
     if (found.decision === "approved") return { ...verdict, decision: "allow", approval: asked, reason: `${verdict.reason} Approved by the owner on this machine, for this call only.` };
     return { ...verdict, decision: "deny", approval: asked, reason: `${verdict.reason.replace(/ A human must confirm (?:it|changes to it)\.$/, "")} ${waitingText(found, dir, env)}` };
   }
   const ask = request ?? (await import("./gateway/approval.mjs")).requestApproval;
   const outcome = await ask({ token: env.ALG_TELEGRAM_TOKEN, chatId: approval.chat_id ?? env.ALG_TELEGRAM_CHAT_ID, command, cwd, repo: approval.repo ?? cwd.split(/[\\/]/).slice(-2).join("/"),
-    reason: verdict.reason, timeoutMs: Math.max(1, Number(approval.timeout_minutes ?? 5)) * 60_000, api: approval.api });
+    reason: verdict.reason, preview, timeoutMs: Math.max(1, Number(approval.timeout_minutes ?? 5)) * 60_000, api: approval.api });
   if (outcome.decision === "approved") return { ...verdict, decision: "allow", approval: { decision: "approved", id: outcome.id, hash: outcome.hash }, reason: `${verdict.reason} Approved by the owner in Telegram, for this command only.` };
   const why = outcome.decision === "timeout" ? "no answer in time" : outcome.decision === "denied" ? "the owner said no" : `approval failed: ${outcome.detail}`;
   return { ...verdict, decision: "deny", approval: { decision: outcome.decision, id: outcome.id, hash: outcome.hash }, reason: `${verdict.reason.replace(/ A human must confirm it\.$/, "")} Not approved (${why}), so it was not run; tell the user.` };
@@ -2354,6 +2358,8 @@ export async function runHook(argv = []) {
   if (isMcpTool(event?.tool_name)) { try { shown = mcpSummary(event); } catch { /* the journal must never block the agent */ } }
   await journal(process.env, { event: "PreToolUse", ...(agent ? { agent } : {}), tool: event?.tool_name, decision: verdict.decision, kind: verdict.kind, reason: verdict.reason, targets: verdict.targets, emptyVar: verdict.emptyVar, alert: verdict.alert,
     snapshot: snapshot?.id ?? undefined, not_saved: snapshot?.skipped.length ? snapshot.skipped.slice(0, 20) : undefined, warn: verdict.warn || undefined, integrity: verdict.integrity, approval: verdict.approval, sequence: verdict.sequence, subagents: verdict.subagents ? { active: verdict.subagents.active, total: verdict.subagents.total } : undefined, command: typeof shown.command === "string" ? (redact ? redactSecrets(shown.command, redact) : shown.command).slice(0, 2000) : undefined, path: shown.path ?? undefined }, context);
+  // Added last: the lines above change the end of the reason, and only now is it known what was copied for undo. The journal keeps the bare reason.
+  if (verdict.decision !== "allow" && !verdict.alert) verdict = { ...verdict, reason: withPreview(verdict.reason, previewFor(verdict.kind, { tool: event?.tool_name, args: input, cwd: String(event?.cwd || process.cwd()) }, { config, snapshot })) };
   if (!asks) return verdict.decision === "allow" ? 0 : answer(refusal(agent, verdict.reason));
   // Codex reads Claude-style hook output but rejects an explicit "allow"; silence lets the call through there.
   const codex = event?.turn_id !== undefined || /[\\/]\.codex[\\/]/.test(String(event?.transcript_path ?? ""));

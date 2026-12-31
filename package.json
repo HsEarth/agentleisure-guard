@@ -51,6 +51,7 @@
     "gateway/",
     "adapters/",
     "local-approvals.mjs",
+    "loss-preview.mjs",
     "sequences.mjs",
     "subagents.mjs",
     "vet.mjs",

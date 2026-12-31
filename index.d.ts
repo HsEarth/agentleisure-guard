@@ -131,7 +131,8 @@ export type JournalEntry = { seq: number; ts: string; tool: string; args: string
 export function entryHash(entry: Omit<JournalEntry, "hash">): string;
 export function verifyJournal(lines: string | string[]): { ok: boolean; entries: number; brokenAt?: number; reason?: string };
 
-export type ApproveFn = (call: { tool: string; args: unknown[] }) => Promise<boolean> | boolean;
+/** `preview`: what the call would cost, in words. The MCP gateway gives it when it is known; createGuard does not. */
+export type ApproveFn = (call: { tool: string; args: unknown[]; preview?: string }) => Promise<boolean> | boolean;
 export function agentLeisureApprover(options: { apiKey: string; baseUrl?: string; notifyUrl?: string; ttlMinutes?: number;
   timeoutSeconds?: number; pollSeconds?: number; onRequest?: (approveUrl: string, request: unknown) => unknown }): ApproveFn;
 

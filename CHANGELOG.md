@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.0 (unreleased)
+
+- **Loss preview:** a question or a refusal of the guard now also says what the call would cost, when that can be looked up quickly: files and folders of a delete, commits and force of a push, uncommitted files of a `reset --hard`, the table and a missing `WHERE`, the package or deployment target, the number of recipients, and whether there is an undo copy or a checkpoint. In the hook (also for Cursor, Codex, Windsurf and OpenHands), local approvals, Telegram, the MCP gateway and the local decision API. No decision changes, and the command is never run for it.
+- The numbers are estimates with limits (5,000 entries, 50 ms, 1.5 s for git). Databases and servers are not asked. When nothing is known the message is the old one. `loss_preview: false` switches it off.
+- With `AGENTLEISURE_KEY` the MCP gateway sends the first 150 characters of the preview to agentleisure.com with the approval request (Slack, Discord, link). `approve` functions of `createMcpGuard` get it as `preview`.
+- README: corrected what is sent with a key. The arguments of a call that needs approval were always sent, not only a summary.
+
 ## 0.11.1
 
 - init --agent claude --force (and the other agents) now writes agentleisure.yaml when there is none, with confirm_external_actions: true and subagents max_concurrent 4 and max_total 12. If the file is already there, only those keys are added when they are missing. A value already set is kept, including confirm_external_actions: false.

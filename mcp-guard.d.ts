@@ -8,8 +8,8 @@ export const POLICY_TOOL: { name: "agentleisure_policy"; description: string; in
 export const ASK_TOOL: { name: "agentleisure_ask_human"; description: string; inputSchema: object };
 
 export type McpGuardOptions = {
-  /** Called for destructive calls and credential access; return true to let the call through. */
-  approve?: ((call: { tool: string; args: unknown[] }) => Promise<boolean> | boolean) | null;
+  /** Called for destructive calls and credential access; return true to let the call through. `preview` says what the call would cost, when known. */
+  approve?: ((call: { tool: string; args: unknown[]; preview?: string }) => Promise<boolean> | boolean) | null;
   /** With no approver: "block" (default) refuses such calls, "allow" forwards them with a warning. */
   askMode?: "block" | "allow";
   /** Refuse a call repeated more than this many times within loopWindowMs (default 10; 0 turns it off). */
@@ -32,6 +32,8 @@ export type McpGuardOptions = {
   /** Add agentleisure_policy and agentleisure_ask_human to the server's tools (default true). */
   agentTools?: boolean;
   cwd?: string;
+  /** The settings of agentleisure.yaml; here only loss_preview is read (false: no preview in the messages). */
+  config?: { loss_preview?: unknown; [section: string]: unknown } | null;
   /** Path of a hash-chained JSON-lines journal. */
   journal?: string | null;
   log?: (message: string) => void;

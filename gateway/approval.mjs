@@ -11,12 +11,13 @@ import { mask } from "./journal.mjs";
 const escape = text => String(text ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 export const commandHash = (command, cwd) => createHash("sha256").update(`${cwd ?? ""}\n${command ?? ""}`).digest("hex").slice(0, 16);
 
-export function approvalMessage({ command, repo, reason, minutes }) {
+export function approvalMessage({ command, repo, reason, preview = null, minutes }) {
   const shown = mask(String(command ?? "")).slice(0, 700);
   return [
     "<b>Agent wants to run an irreversible action</b>",
     `<b>Repository:</b> ${escape(repo || "(unknown)")}`,
     `<b>Why it needs you:</b> ${escape(String(reason ?? "").replace(/^agentleisure-guard:\s*/, "").slice(0, 300))}`,
+    ...(preview ? [`<b>Loss preview:</b> ${escape(mask(String(preview)).slice(0, 600))}`] : []),
     `<b>Command:</b>\n<pre>${escape(shown)}</pre>`,
     `No answer in ${minutes} min = <b>No</b>. A yes covers this one command only.`,
   ].join("\n");
@@ -40,7 +41,7 @@ export function telegramClient({ token, api = "https://api.telegram.org", fetchI
 
 // Sends the request and waits. Returns { decision: "approved" | "denied" | "timeout" | "error", id, hash, detail }.
 // Anything but "approved" means the action must not run.
-export async function requestApproval({ token, chatId, command, cwd, repo, reason, timeoutMs = 5 * 60_000, api, fetchImpl, pollSeconds = 25, now = () => Date.now() }) {
+export async function requestApproval({ token, chatId, command, cwd, repo, reason, preview = null, timeoutMs = 5 * 60_000, api, fetchImpl, pollSeconds = 25, now = () => Date.now() }) {
   const id = randomBytes(8).toString("hex");
   const hash = commandHash(command, cwd);
   const owner = String(chatId ?? "");
@@ -50,13 +51,13 @@ export async function requestApproval({ token, chatId, command, cwd, repo, reaso
   const minutes = Math.max(1, Math.round(timeoutMs / 60_000));
   let sent;
   try {
-    sent = await client.call("sendMessage", { chat_id: owner, text: approvalMessage({ command, repo, reason, minutes }), parse_mode: "HTML",
+    sent = await client.call("sendMessage", { chat_id: owner, text: approvalMessage({ command, repo, reason, preview, minutes }), parse_mode: "HTML",
       reply_markup: { inline_keyboard: [[{ text: "✅ Yes, run it", callback_data: `alg:${id}:${hash}:a` }, { text: "❌ No", callback_data: `alg:${id}:${hash}:d` }]] } });
   } catch (error) { return { decision: "error", id, hash, detail: scrub(error.message, token) }; }
   const deadline = now() + timeoutMs;
   let offset;
   const finish = async (decision, note) => {
-    try { await client.call("editMessageText", { chat_id: owner, message_id: sent.message_id, text: `${approvalMessage({ command, repo, reason, minutes })}\n\n<b>${escape(note)}</b>`, parse_mode: "HTML" }); } catch { /* the decision stands either way */ }
+    try { await client.call("editMessageText", { chat_id: owner, message_id: sent.message_id, text: `${approvalMessage({ command, repo, reason, preview, minutes })}\n\n<b>${escape(note)}</b>`, parse_mode: "HTML" }); } catch { /* the decision stands either way */ }
     return { decision, id, hash, detail: note };
   };
   while (now() < deadline) {

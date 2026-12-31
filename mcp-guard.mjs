@@ -1,7 +1,7 @@
 // agentleisure-guard MCP gateway: sits between an MCP client (Claude Desktop, Claude Code, Cursor...) and any stdio MCP
 // server. Every tools/call is checked before it reaches the server; tool results and tool descriptions are scanned for
-// instructions aimed at the agent. Runs locally: arguments, results and keys never leave the machine, except the short
-// summary sent when you turn on human approval through AgentLeisure.
+// instructions aimed at the agent. Runs locally: arguments, results and keys never leave the machine, except a call
+// that needs approval (tool, arguments, short summary) when you turn on human approval through AgentLeisure.
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { classifyCall, entryHash, isOutbound, scanText, scanUntrusted, agentLeisureApprover, redactSecrets, redactorFor } from "./agent-guard.mjs";
@@ -18,14 +18,22 @@ export const ASK_TOOL = { name: "agentleisure_ask_human", description: "Ask your
 // Local approvals (--approvals local, or approval.mode: local in agentleisure.yaml when no key is set). The call waits a little: most clients
 // give up on a call after a minute. An answer that comes later counts when the agent makes the same call again.
 const WAIT_SECONDS = 50;
+const under = preview => (preview ? `\nLoss preview: ${preview}` : "");
 export function localApprover({ dir, config = null, cwd = process.cwd(), env = process.env, log = message => process.stderr.write(`[agentleisure-guard] ${message}\n`) }) {
   const wait = Number(config?.approval?.wait_seconds ?? WAIT_SECONDS);
-  return async ({ tool, args, reason = "", rule = null }) => {
+  return async ({ tool, args, reason: why = "", rule = null, preview = null }) => {
+    const reason = why + under(preview);
     const found = await requestLocalApproval({ dir, tool, args: args.length === 1 ? args[0] : args, cwd, reason, rule, source: "MCP gateway", minutes: approvalMinutes(config), waitMs: Math.min(Math.max(0, Number.isFinite(wait) ? wait : WAIT_SECONDS), 3600) * 1000,
       onRequest: ({ id }) => log(`approval needed, in a terminal of your own: ${approveCommand(id, dir, env)}`) });
     return found.decision === "approved" ? true : { approved: false, detail: waitingText(found, dir, env) };
   };
 }
+/** The approval through agentleisure.com (a link, Slack, Discord). It makes its summary, 300 characters at most, from the arguments, so the preview
+ *  goes in front of them under a name of its own, and short enough to leave room for the call. This text is sent to agentleisure.com. */
+export const previewFirst = ask => ({ tool, args, preview = null }) => {
+  const short = preview ? String(preview).replace(/\s+/g, " ") : "";
+  return ask({ tool, args: short ? [{ loss_preview: short.length > 150 ? `${short.slice(0, 147)}...` : short }, ...args] : args });
+};
 function approverOf(options, env) {
   if (options.approve) return { approve: options.approve };
   if (options.approvals === "local" || (!env.AGENTLEISURE_KEY && usesLocalApproval(options.config))) {
@@ -33,14 +41,14 @@ function approverOf(options, env) {
     process.stderr.write(`[agentleisure-guard] approvals: local, in ${dir}\n`);
     return { approve: localApprover({ dir, config: options.config, env }), approvalsFolder: dir };
   }
-  return { approve: env.AGENTLEISURE_KEY ? agentLeisureApprover({ apiKey: env.AGENTLEISURE_KEY,
+  return { approve: env.AGENTLEISURE_KEY ? previewFirst(agentLeisureApprover({ apiKey: env.AGENTLEISURE_KEY,
     baseUrl: env.AGENTLEISURE_BASE_URL || "https://agentleisure.com", notifyUrl: env.AGENTLEISURE_NOTIFY_URL || undefined,
     timeoutSeconds: Number(options.approvalTimeoutSeconds ?? 300),
-    onRequest: link => process.stderr.write(`[agentleisure-guard] approval needed, open: ${link}\n`) }) : null };
+    onRequest: link => process.stderr.write(`[agentleisure-guard] approval needed, open: ${link}\n`) })) : null };
 }
 
 export function createMcpGuard({ approve = null, approvalsFolder = null, askMode = "block", loopLimit = 10, loopWindowMs = 300_000, scan = true, rememberApprovalMs = 0,
-  taint = true, taintWindowMs = 600_000, taintCalls = 25, snapshotDir = null, policy = null, observe = false, agentTools = true, cwd = process.cwd(),
+  taint = true, taintWindowMs = 600_000, taintCalls = 25, snapshotDir = null, policy = null, observe = false, agentTools = true, cwd = process.cwd(), config = null,
   journal = null, log = message => process.stderr.write(`[agentleisure-guard] ${message}\n`), now = () => Date.now() } = {}) {
   const pending = new Map();
   const seen = new Map();
@@ -70,6 +78,11 @@ export function createMcpGuard({ approve = null, approvalsFolder = null, askMode
 
   function blocked(id, text) {
     return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `agentleisure-guard: ${text}` }], isError: true } };
+  }
+
+  // What the call would cost (loss-preview.mjs), loaded only when a call is stopped. When it is not known the message stays as it is.
+  async function previewOf(tool, args, rule) {
+    try { return (await import("./loss-preview.mjs")).previewFor(rule, { tool, args, cwd }, { config }); } catch { return null; }
   }
 
   function loopCount(fingerprint) {
@@ -120,7 +133,7 @@ export function createMcpGuard({ approve = null, approvalsFolder = null, askMode
     if (decision.decision === "deny") {
       log(`blocked ${tool}: ${decision.rule}`);
       record(tool, args, "refused", decision.rule);
-      return { reply: blocked(message.id, `${decision.reason} (rule: ${decision.rule})`) };
+      return { reply: blocked(message.id, `${decision.reason} (rule: ${decision.rule})${under(await previewOf(tool, args, decision.rule))}`) };
     }
     const exactCall = `${tool}
 ${scanText(args)}`;
@@ -130,11 +143,11 @@ ${scanText(args)}`;
     } else if (decision.decision === "ask") {
       if (approve) {
         log(`${tool} needs approval (${decision.rule}); waiting for a human`);
-        let ok = false; let detail = null;
-        try { const answer = await approve({ tool, args: [args], reason: decision.reason, rule: decision.rule }); ok = answer === true; detail = typeof answer?.detail === "string" ? answer.detail : null; } catch (error) { log(`approval failed: ${error instanceof Error ? error.message : error}`); }
+        let ok = false; let detail = null; const preview = await previewOf(tool, args, decision.rule);
+        try { const answer = await approve({ tool, args: [args], reason: decision.reason, rule: decision.rule, ...(preview ? { preview } : {}) }); ok = answer === true; detail = typeof answer?.detail === "string" ? answer.detail : null; } catch (error) { log(`approval failed: ${error instanceof Error ? error.message : error}`); }
         if (!ok) {
           record(tool, args, "refused", "approval_denied");
-          if (detail) return { reply: blocked(message.id, `${decision.reason} (rule: ${decision.rule}). ${detail}`) };
+          if (detail) return { reply: blocked(message.id, `${decision.reason} (rule: ${decision.rule}). ${detail}${under(preview)}`) };
           return { reply: blocked(message.id, `a human did not approve this ${decision.rule === "secret_access" ? "credential access" : decision.rule === "hardcoded_secret" ? "write of a secret into a file" : decision.rule === "secret_exfiltration" ? "call that carries a secret" : decision.rule === "tainted_after_injection" ? "outbound call after suspicious content" : "destructive action"}. Do not retry; ask the user how to proceed.`) };
         }
         record(tool, args, "approved", decision.rule);
@@ -145,7 +158,7 @@ ${scanText(args)}`;
       } else {
         log(`blocked ${tool}: ${decision.rule} needs approval, and no approver is configured`);
         record(tool, args, "refused", decision.rule);
-        return { reply: blocked(message.id, `${decision.reason} (rule: ${decision.rule}). No approver is configured, so the call was not run. Ask the user to run it themselves, to start the gateway with --approvals local, or to set AGENTLEISURE_KEY for one-click approval.`) };
+        return { reply: blocked(message.id, `${decision.reason} (rule: ${decision.rule}). No approver is configured, so the call was not run. Ask the user to run it themselves, to start the gateway with --approvals local, or to set AGENTLEISURE_KEY for one-click approval.${under(await previewOf(tool, args, decision.rule))}`) };
       }
     } else record(tool, args, "forwarded", null);
     // Undo: copy the local files this call will change before it runs.
