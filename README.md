@@ -4,6 +4,7 @@
 [![SLSA provenance](https://img.shields.io/badge/SLSA-provenance%20v1-2f5bea.svg)](https://www.npmjs.com/package/agentleisure-guard#provenance)
 [![Socket.dev](https://socket.dev/api/badge/npm/package/agentleisure-guard)](https://socket.dev/npm/package/agentleisure-guard)
 [![Test](https://github.com/HsEarth/agentleisure-guard/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/HsEarth/agentleisure-guard/actions/workflows/test.yml?query=branch%3Amain)
+[![Glama](https://glama.ai/mcp/servers/HsEarth/agentleisure-guard/badges/score.svg)](https://glama.ai/mcp/servers/HsEarth/agentleisure-guard)
 
 **Check, stop, roll back.** A zero-dependency safety layer for Claude Code, Cursor, Codex, OpenClaw and MCP agents: it checks what your agent can break, stops destructive commands and secret leaks before they run, and rolls back the files an agent changed.
 
